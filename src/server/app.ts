@@ -198,6 +198,24 @@ function formatSupabaseError(
   return `${context}${codePart}: ${err.message || 'Unknown database error'}${detailPart}${hintPart}`;
 }
 
+function extractErrorMessage(err: unknown, context: string): string {
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  if (err && typeof err === 'object') {
+    const supaErr = err as {
+      code?: string;
+      message?: string;
+      details?: string;
+      hint?: string;
+    };
+    if (supaErr.message || supaErr.code || supaErr.details) {
+      return formatSupabaseError(context, supaErr);
+    }
+  }
+  return `${context}.`;
+}
+
 function isMissingColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
   if (!err) return false;
   return (
@@ -1243,7 +1261,7 @@ export function createApiApp(): express.Express {
   // --- Batches CRUD ---
   app.post('/api/admin/batches', requireAdmin, async (req, res) => {
     try {
-      const admin = requireSupabaseAdmin();
+      const supabaseAdmin = requireSupabaseAdmin();
       const { name, exam_type, subject, instructor, monthly_fee, medium, schedule_summary } =
         req.body || {};
 
@@ -1255,40 +1273,63 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'Batch name and subject/course are required.' });
       }
 
-      const { data, error } = await admin
-        .from('batches')
-        .insert({
-          name: trimmedName,
-          exam_type: trimmedCategory,
-          subject: trimmedSubject,
-          instructor: String(instructor || '').trim(),
-          monthly_fee: Math.max(0, Number(monthly_fee) || 0),
-          medium: String(medium || 'English').trim(),
-          schedule_summary: String(schedule_summary || '').trim(),
-          active: true,
-        })
-        .select('*')
-        .single();
+      const payload: Record<string, unknown> = {
+        name: trimmedName,
+        exam_type: trimmedCategory,
+        subject: trimmedSubject,
+        instructor: String(instructor || '').trim(),
+        monthly_fee: Math.max(0, Number(monthly_fee) || 0),
+        medium: String(medium || 'English').trim(),
+        schedule_summary: String(schedule_summary || '').trim(),
+        active: true,
+      };
 
-      if (error) {
-        if (error.code === '23514' || error.code === '22001') {
-          return res.status(400).json({
-            error:
-              'Your database batches table still restricts exam_type. Run: ALTER TABLE public.batches DROP CONSTRAINT IF EXISTS batches_exam_type_check; ALTER TABLE public.batches ALTER COLUMN exam_type TYPE TEXT; ALTER TABLE public.batches ALTER COLUMN exam_type DROP NOT NULL;',
-          });
+      let lastError: { code?: string; message?: string; details?: string; hint?: string } | null = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const { data, error } = await supabaseAdmin
+          .schema('public')
+          .from('batches')
+          .insert(payload)
+          .select('*')
+          .single();
+
+        if (!error && data) {
+          return res.status(201).json({ batch: data });
         }
-        throw error;
+
+        lastError = error;
+        const colMatch = error?.message?.match(/'([a-zA-Z0-9_]+)' column|column "([a-zA-Z0-9_]+)"/i);
+        const missingCol = colMatch?.[1] || colMatch?.[2];
+        if (
+          error &&
+          isMissingColumnError(error) &&
+          missingCol &&
+          missingCol !== 'name' &&
+          missingCol in payload
+        ) {
+          delete payload[missingCol];
+          continue;
+        }
+        break;
       }
-      return res.status(201).json({ batch: data });
+
+      console.error('[ADMIN_BATCH_CREATE] Supabase error:', lastError);
+      return res.status(400).json({
+        error: formatSupabaseError('Failed to create batch', lastError || {}),
+        code: lastError?.code || undefined,
+        details: lastError?.details || undefined,
+        hint: lastError?.hint || undefined,
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to create batch.';
+      console.error('[ADMIN_BATCH_CREATE] Unexpected error:', err);
+      const msg = extractErrorMessage(err, 'Failed to create batch');
       return res.status(400).json({ error: msg });
     }
   });
 
   app.patch('/api/admin/batches/:id', requireAdmin, async (req, res) => {
     try {
-      const admin = requireSupabaseAdmin();
+      const supabaseAdmin = requireSupabaseAdmin();
       const updates: Record<string, unknown> = {};
       const allowed = ['name', 'exam_type', 'subject', 'instructor', 'monthly_fee', 'medium', 'schedule_summary', 'active'];
       for (const field of allowed) {
@@ -1303,37 +1344,68 @@ export function createApiApp(): express.Express {
           }
         }
       }
-      const { data, error } = await admin
-        .from('batches')
-        .update(updates)
-        .eq('id', req.params.id)
-        .select('*')
-        .single();
 
-      if (error) {
-        if (error.code === '23514' || error.code === '22001') {
-          return res.status(400).json({
-            error:
-              'Your database batches table still restricts exam_type. Run: ALTER TABLE public.batches DROP CONSTRAINT IF EXISTS batches_exam_type_check; ALTER TABLE public.batches ALTER COLUMN exam_type TYPE TEXT; ALTER TABLE public.batches ALTER COLUMN exam_type DROP NOT NULL;',
-          });
+      let lastError: { code?: string; message?: string; details?: string; hint?: string } | null = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const { data, error } = await supabaseAdmin
+          .schema('public')
+          .from('batches')
+          .update(updates)
+          .eq('id', req.params.id)
+          .select('*')
+          .single();
+
+        if (!error && data) {
+          return res.json({ batch: data });
         }
-        throw error;
+
+        lastError = error;
+        const colMatch = error?.message?.match(/'([a-zA-Z0-9_]+)' column|column "([a-zA-Z0-9_]+)"/i);
+        const missingCol = colMatch?.[1] || colMatch?.[2];
+        if (
+          error &&
+          isMissingColumnError(error) &&
+          missingCol &&
+          missingCol !== 'name' &&
+          missingCol in updates
+        ) {
+          delete updates[missingCol];
+          continue;
+        }
+        break;
       }
-      return res.json({ batch: data });
+
+      console.error('[ADMIN_BATCH_UPDATE] Supabase error:', lastError);
+      return res.status(400).json({
+        error: formatSupabaseError('Failed to update batch', lastError || {}),
+        code: lastError?.code || undefined,
+        details: lastError?.details || undefined,
+        hint: lastError?.hint || undefined,
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to update batch.';
+      console.error('[ADMIN_BATCH_UPDATE] Unexpected error:', err);
+      const msg = extractErrorMessage(err, 'Failed to update batch');
       return res.status(400).json({ error: msg });
     }
   });
 
   app.delete('/api/admin/batches/:id', requireAdmin, async (req, res) => {
     try {
-      const admin = requireSupabaseAdmin();
-      const { error } = await admin.from('batches').delete().eq('id', req.params.id);
-      if (error) throw error;
+      const supabaseAdmin = requireSupabaseAdmin();
+      const { error } = await supabaseAdmin
+        .schema('public')
+        .from('batches')
+        .delete()
+        .eq('id', req.params.id);
+      if (error) {
+        return res.status(400).json({
+          error: formatSupabaseError('Failed to delete batch', error),
+          code: error.code,
+        });
+      }
       return res.json({ ok: true });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete batch.';
+      const msg = extractErrorMessage(err, 'Failed to delete batch');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1386,7 +1458,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.status(201).json({ liveClass: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to schedule live class.';
+      const msg = extractErrorMessage(err, 'Failed to schedule live class');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1435,7 +1507,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ liveClass: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to update live class.';
+      const msg = extractErrorMessage(err, 'Failed to update live class');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1474,7 +1546,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ liveClass: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to reschedule class.';
+      const msg = extractErrorMessage(err, 'Failed to reschedule class');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1500,7 +1572,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ liveClass: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to cancel class.';
+      const msg = extractErrorMessage(err, 'Failed to cancel class');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1512,7 +1584,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ ok: true });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete live class.';
+      const msg = extractErrorMessage(err, 'Failed to delete live class');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1538,7 +1610,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.status(201).json({ notice: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to post notice.';
+      const msg = extractErrorMessage(err, 'Failed to post notice');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1561,7 +1633,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ notice: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to update notice.';
+      const msg = extractErrorMessage(err, 'Failed to update notice');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1573,7 +1645,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ ok: true });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete notice.';
+      const msg = extractErrorMessage(err, 'Failed to delete notice');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1626,7 +1698,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.status(201).json({ lesson: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to publish lesson.';
+      const msg = extractErrorMessage(err, 'Failed to publish lesson');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1666,7 +1738,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ lesson: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to update lesson.';
+      const msg = extractErrorMessage(err, 'Failed to update lesson');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1678,7 +1750,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ ok: true });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete lesson.';
+      const msg = extractErrorMessage(err, 'Failed to delete lesson');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1811,7 +1883,7 @@ export function createApiApp(): express.Express {
 
       return res.status(201).json(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to create student.';
+      const msg = extractErrorMessage(err, 'Failed to create student');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1873,7 +1945,7 @@ export function createApiApp(): express.Express {
           errors.push({
             row: rowNumber,
             email: email || '—',
-            reason: err instanceof Error ? err.message : 'Unable to add student.',
+            reason: extractErrorMessage(err, 'Unable to add student'),
           });
         }
       }
@@ -1884,7 +1956,7 @@ export function createApiApp(): express.Express {
         errors,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'CSV import failed.';
+      const msg = extractErrorMessage(err, 'CSV import failed');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1911,7 +1983,7 @@ export function createApiApp(): express.Express {
 
       return res.json({ ok: true, enrolled_batch_ids: batchIds });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to update batch enrollment.';
+      const msg = extractErrorMessage(err, 'Failed to update batch enrollment');
       return res.status(400).json({ error: msg });
     }
   });
@@ -1993,7 +2065,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ student: normalizeUserRow(data as Record<string, unknown>) });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to update student.';
+      const msg = extractErrorMessage(err, 'Failed to update student');
       return res.status(400).json({ error: msg });
     }
   });
@@ -2016,7 +2088,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ payment: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to approve payment.';
+      const msg = extractErrorMessage(err, 'Failed to approve payment');
       return res.status(400).json({ error: msg });
     }
   });
@@ -2043,7 +2115,7 @@ export function createApiApp(): express.Express {
       if (error) throw error;
       return res.json({ payment: data });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to reject payment.';
+      const msg = extractErrorMessage(err, 'Failed to reject payment');
       return res.status(400).json({ error: msg });
     }
   });
@@ -2070,7 +2142,7 @@ export function createApiApp(): express.Express {
 
       return res.json({ ok: true });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete payment slip.';
+      const msg = extractErrorMessage(err, 'Failed to delete payment slip');
       return res.status(400).json({ error: msg });
     }
   });

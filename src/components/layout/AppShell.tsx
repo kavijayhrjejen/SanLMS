@@ -122,7 +122,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pageTitle = getPageTitle(location.pathname, user.role);
 
   return (
-    <div className="min-h-screen bg-[#F7F7F6] text-[#0A0A0A] flex">
+    <div className="min-h-[100dvh] w-full overflow-x-clip bg-[#F7F7F6] text-[#0A0A0A] flex">
       {/* Desktop Fixed Left Sidebar (w-60, solid #0A0A0A) */}
       <aside className="hidden md:flex md:flex-col md:fixed md:inset-y-0 md:left-0 w-60 bg-[#0A0A0A] text-white z-30 border-r border-neutral-900">
         {/* Brand Header */}
@@ -302,7 +302,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Mobile Sticky Bottom Navigation Bar (5 items, solid #0A0A0A, #F4C400 active + top indicator border) */}
       <nav
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-[#0A0A0A] border-t border-neutral-800 grid grid-cols-5"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 min-h-16 pb-[env(safe-area-inset-bottom)] bg-[#0A0A0A] border-t border-neutral-800 grid grid-cols-5"
         aria-label="Mobile navigation"
       >
         {mobileNavItems.map((item) => {

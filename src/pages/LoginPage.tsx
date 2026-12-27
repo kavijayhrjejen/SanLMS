@@ -89,7 +89,7 @@ export function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#F7F7F6] text-[#0A0A0A] flex flex-col items-center justify-center px-4 py-10 sm:px-6">
+    <div className="min-h-[100dvh] w-full overflow-x-clip bg-[#F7F7F6] text-[#0A0A0A] flex flex-col items-center justify-center px-4 py-10 sm:px-6">
       <main className="w-full max-w-md space-y-6">
         {/* Dynamic Academy Logo & Brand Mark (synced with Admin Site Settings) */}
         <div className="flex flex-col items-center text-center gap-3 min-h-[88px] justify-center">

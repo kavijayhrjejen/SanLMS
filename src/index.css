@@ -10,13 +10,62 @@
     font-family: var(--font-sans);
     background-color: #F7F7F6;
     color: #0A0A0A;
+    max-width: 100%;
+    overflow-x: clip;
+    overscroll-behavior-x: none;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    touch-action: manipulation;
   }
 
   body {
     margin: 0;
     min-height: 100vh;
+    min-height: 100dvh;
+    max-width: 100%;
+    overflow-x: clip;
+    overscroll-behavior-x: none;
     background-color: #F7F7F6;
     color: #0A0A0A;
+  }
+
+  #root {
+    min-height: 100vh;
+    min-height: 100dvh;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    touch-action: manipulation;
+  }
+
+  /* Prevent iOS Safari and mobile browsers from auto-zooming on input focus */
+  @media (max-width: 767px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    select,
+    textarea {
+      font-size: 16px !important;
+      line-height: 1.4;
+    }
+
+    [role="dialog"] {
+      align-items: flex-start;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      padding-top: 1.5rem;
+      padding-bottom: 2rem;
+    }
+
+    [role="dialog"] > div {
+      max-height: calc(100dvh - 3rem);
+      overflow-y: auto;
+    }
   }
 
   .font-mono {

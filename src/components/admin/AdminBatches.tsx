@@ -41,6 +41,7 @@ export function AdminBatches() {
   // Batch Modal State
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [editingBatch, setEditingBatch] = useState<Batch | null>(null);
+  const [batchError, setBatchError] = useState<string | null>(null);
   const [batchForm, setBatchForm] = useState({
     name: '',
     exam_type: '',
@@ -79,6 +80,7 @@ export function AdminBatches() {
   // --- Batch Handlers ---
   const openCreateBatch = () => {
     setEditingBatch(null);
+    setBatchError(null);
     setBatchForm({
       name: '',
       exam_type: '',
@@ -93,6 +95,7 @@ export function AdminBatches() {
 
   const openEditBatch = (b: Batch) => {
     setEditingBatch(b);
+    setBatchError(null);
     setBatchForm({
       name: b.name,
       exam_type: b.exam_type || '',
@@ -108,6 +111,7 @@ export function AdminBatches() {
   const handleSaveBatch = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setBatchError(null);
     try {
       const payload = {
         ...batchForm,
@@ -129,7 +133,9 @@ export function AdminBatches() {
       setBatchModalOpen(false);
       await refresh();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Failed to save batch', 'warning');
+      const msg = err instanceof Error ? err.message : 'Failed to save batch';
+      setBatchError(msg);
+      pushToast(msg, 'warning');
     } finally {
       setSaving(false);
     }
@@ -592,6 +598,14 @@ export function AdminBatches() {
               </button>
             </div>
             <form onSubmit={handleSaveBatch} className="p-5 space-y-4 text-xs">
+              {batchError && (
+                <div
+                  role="alert"
+                  className="p-3 bg-[#F7F7F6] border-l-2 border-[#D81B60] text-[#D81B60] font-mono text-[11px] break-words"
+                >
+                  {batchError}
+                </div>
+              )}
               <div>
                 <label className="block font-semibold text-[#0A0A0A] mb-1">Batch Name</label>
                 <input
