@@ -14,26 +14,56 @@ import {
   UserProfile,
 } from '../types/lms';
 
-const FALLBACK_SETTINGS: SiteSettings = {
+const SETTINGS_CACHE_KEY = 'lms_cached_site_settings_v1';
+
+const EMPTY_SETTINGS: SiteSettings = {
   id: 1,
-  site_name: 'Meridian Academy',
+  site_name: '',
   logo_url: '',
   favicon_url: '',
-  support_whatsapp: 'https://wa.me/94772104890',
-  instructor_name: 'Academy Instructor',
-  current_month: 'May 2026',
+  support_whatsapp: '',
+  instructor_name: '',
+  current_month: '',
   bank_details: {
-    bankName: 'Commercial Bank of Ceylon PLC',
-    branchName: 'Colombo Branch',
-    accountName: 'Meridian Academy',
-    accountNumber: '8004 5921 7730',
-    instructions: 'Include your Student ID and Batch name in the transfer remark.',
+    bankName: '',
+    branchName: '',
+    accountName: '',
+    accountNumber: '',
+    instructions: '',
   },
 };
+
+function readCachedSettings(): SiteSettings | null {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SiteSettings>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      ...EMPTY_SETTINGS,
+      ...parsed,
+      bank_details: {
+        ...EMPTY_SETTINGS.bank_details,
+        ...(parsed.bank_details || {}),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedSettings(settings: SiteSettings) {
+  try {
+    window.localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
 
 interface AuthContextValue {
   user: UserProfile | null;
   authLoading: boolean;
+  settingsLoaded: boolean;
   siteSettings: SiteSettings;
   configStatus: SystemConfigStatus;
   login: (email: string, password: string) => Promise<UserProfile>;
@@ -61,7 +91,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [siteSettings, setSiteSettings] = useState<SiteSettings>(FALLBACK_SETTINGS);
+  const [cachedInitial] = useState<SiteSettings | null>(() => readCachedSettings());
+  const [siteSettings, setSiteSettings] = useState<SiteSettings>(
+    () => cachedInitial || EMPTY_SETTINGS
+  );
+  const [settingsLoaded, setSettingsLoaded] = useState<boolean>(() => Boolean(cachedInitial));
   const [configStatus, setConfigStatus] = useState<SystemConfigStatus>({
     supabaseConfigured: true,
     r2Configured: true,
@@ -80,16 +114,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
+  const setSiteSettingsLocal = useCallback((nextSettings: SiteSettings) => {
+    setSiteSettings(nextSettings);
+    setSettingsLoaded(true);
+    writeCachedSettings(nextSettings);
+  }, []);
+
   const refreshSettings = useCallback(async () => {
     try {
       const res = await apiFetch<{
         settings: SiteSettings;
         configStatus: SystemConfigStatus;
       }>('/api/public/settings');
-      if (res.settings) setSiteSettings(res.settings);
+      if (res.settings) {
+        setSiteSettings(res.settings);
+        writeCachedSettings(res.settings);
+      }
       if (res.configStatus) setConfigStatus(res.configStatus);
     } catch {
-      // Retain fallback shell settings
+      // Keep cached or empty settings on transient failure
+    } finally {
+      setSettingsLoaded(true);
     }
   }, []);
 
@@ -186,6 +231,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       value={{
         user,
         authLoading,
+        settingsLoaded,
         siteSettings,
         configStatus,
         login,
@@ -193,7 +239,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         logout,
         refreshSession,
         refreshSettings,
-        setSiteSettingsLocal: setSiteSettings,
+        setSiteSettingsLocal,
         toasts,
         pushToast,
         dismissToast,

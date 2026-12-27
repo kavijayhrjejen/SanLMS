@@ -5,7 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import { sanitizeAssetUrl, sanitizeExternalUrl } from '../lib/urlSafety';
 
 export function LoginPage() {
-  const { user, siteSettings, configStatus, login, register, refreshSettings } = useAuth();
+  const { user, settingsLoaded, siteSettings, configStatus, login, register, refreshSettings } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
@@ -92,22 +92,33 @@ export function LoginPage() {
     <div className="min-h-screen bg-[#F7F7F6] text-[#0A0A0A] flex flex-col items-center justify-center px-4 py-10 sm:px-6">
       <main className="w-full max-w-md space-y-6">
         {/* Dynamic Academy Logo & Brand Mark (synced with Admin Site Settings) */}
-        <div className="flex flex-col items-center text-center gap-3">
-          {safeLogoUrl ? (
-            <img
-              src={safeLogoUrl}
-              alt={`${siteSettings.site_name} logo`}
-              referrerPolicy="no-referrer"
-              className="h-14 max-w-[220px] object-contain"
-            />
+        <div className="flex flex-col items-center text-center gap-3 min-h-[88px] justify-center">
+          {!settingsLoaded && !siteSettings.site_name ? (
+            <>
+              <div className="w-12 h-12 bg-[#E4E4E7] rounded-sm animate-pulse" />
+              <div className="h-5 w-40 bg-[#E4E4E7] rounded-sm animate-pulse" />
+            </>
           ) : (
-            <div className="w-12 h-12 bg-[#0A0A0A] text-[#F4C400] border border-[#0A0A0A] rounded-sm flex items-center justify-center font-bold text-base tracking-tight">
-              {initials || 'MA'}
-            </div>
+            <>
+              {safeLogoUrl ? (
+                <img
+                  src={safeLogoUrl}
+                  alt={siteSettings.site_name ? `${siteSettings.site_name} logo` : 'Portal logo'}
+                  referrerPolicy="no-referrer"
+                  className="h-14 max-w-[220px] object-contain"
+                />
+              ) : (
+                <div className="w-12 h-12 bg-[#0A0A0A] text-[#F4C400] border border-[#0A0A0A] rounded-sm flex items-center justify-center font-bold text-base tracking-tight">
+                  {initials || 'LMS'}
+                </div>
+              )}
+              {siteSettings.site_name && (
+                <h1 className="text-lg font-bold tracking-tight text-[#0A0A0A]">
+                  {siteSettings.site_name}
+                </h1>
+              )}
+            </>
           )}
-          <h1 className="text-lg font-bold tracking-tight text-[#0A0A0A]">
-            {siteSettings.site_name}
-          </h1>
         </div>
 
         {/* Single Device / Session Lock Alert */}

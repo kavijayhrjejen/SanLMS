@@ -138,11 +138,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               />
             ) : (
               <div className="w-8 h-8 bg-[#F4C400] text-[#0A0A0A] rounded-sm flex items-center justify-center font-bold text-xs tracking-tight shrink-0">
-                {initials || 'MA'}
+                {initials || 'LMS'}
               </div>
             )}
             <div className="min-w-0">
-              <div className="text-sm font-bold tracking-tight text-white truncate">
+              <div className="text-sm font-bold tracking-tight text-white truncate min-h-[20px]">
                 {siteSettings.site_name}
               </div>
               <div className="text-[11px] text-neutral-400 truncate">
@@ -241,7 +241,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 />
               ) : (
                 <div className="w-7 h-7 bg-[#0A0A0A] text-[#F4C400] rounded-sm flex items-center justify-center font-bold text-[11px]">
-                  {initials || 'MA'}
+                  {initials || 'LMS'}
                 </div>
               )}
             </div>
