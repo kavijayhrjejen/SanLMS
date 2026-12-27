@@ -1,0 +1,2227 @@
+import dotenv from 'dotenv';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import express, { NextFunction, Request, Response } from 'express';
+import cookieParser from 'cookie-parser';
+import multer from 'multer';
+import {
+  checkSupabaseAdminConfigured,
+  checkSupabaseConfigured,
+  requireSupabaseAdmin,
+  requireSupabaseClient,
+} from './src/lib/supabase.ts';
+import {
+  checkR2Configured,
+  deleteBrandingAssetFromR2,
+  deleteSlipFromR2,
+  getBrandingAssetFromR2,
+  getSlipSignedUrl,
+  uploadBrandingAssetToR2,
+  uploadSlipToR2,
+} from './src/lib/r2.ts';
+import {
+  extractYouTubeId,
+  sanitizeAssetUrl,
+  sanitizeExternalUrl,
+} from './src/lib/urlSafety.ts';
+import type { SiteSettings, UserProfile } from './src/types/lms.ts';
+
+// Load local env files if present without overriding runtime-injected secrets
+dotenv.config({ path: '.env.local' });
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DEFAULT_SETTINGS: SiteSettings = {
+  id: 1,
+  site_name: 'Meridian Academy',
+  logo_url: '',
+  favicon_url: '',
+  support_whatsapp: 'https://wa.me/94772104890',
+  instructor_name: 'Academy Instructor',
+  current_month: 'May 2026',
+  bank_details: {
+    bankName: 'Commercial Bank of Ceylon PLC',
+    branchName: 'Colombo Branch',
+    accountName: 'Meridian Academy',
+    accountNumber: '8004 5921 7730',
+    instructions: 'Include your Student ID and Batch Name in the transfer remark.',
+  },
+};
+
+const ALLOWED_SLIP_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
+
+const ALLOWED_BRANDING_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+]);
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB max
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_SLIP_MIME_TYPES.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only JPG, PNG, WebP, or PDF bank slips are allowed.'));
+    }
+  },
+});
+
+const brandingUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 2 * 1024 * 1024 }, // 2 MB max
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_BRANDING_MIME_TYPES.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only PNG, JPG, WebP, or ICO files are allowed for logo and favicon.'));
+    }
+  },
+});
+
+interface AuthenticatedRequest extends Request {
+  authUser?: UserProfile;
+  accessToken?: string;
+  sessionToken?: string;
+}
+
+function isSecureRequest(req: Request): boolean {
+  return (
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    process.env.NODE_ENV === 'production'
+  );
+}
+
+function buildCookieHeader(
+  name: string,
+  value: string,
+  maxAgeSec: number,
+  secure: boolean
+): string {
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (secure) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+function setAuthCookies(
+  req: Request,
+  res: Response,
+  accessToken: string,
+  sessionToken: string
+) {
+  const secure = isSecureRequest(req);
+  const maxAge = 60 * 60 * 24 * 7; // 7 days
+  res.setHeader('Set-Cookie', [
+    buildCookieHeader('lms_access_token', accessToken, maxAge, secure),
+    buildCookieHeader('lms_session_token', sessionToken, maxAge, secure),
+  ]);
+}
+
+function clearAuthCookies(req: Request, res: Response) {
+  const secure = isSecureRequest(req);
+  res.setHeader('Set-Cookie', [
+    buildCookieHeader('lms_access_token', '', 0, secure),
+    buildCookieHeader('lms_session_token', '', 0, secure),
+  ]);
+}
+
+function extractTokens(req: Request): { accessToken: string; sessionToken: string } {
+  const authHeader = req.headers.authorization;
+  const bearerToken =
+    authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+  const cookieAccess =
+    typeof req.cookies?.lms_access_token === 'string'
+      ? req.cookies.lms_access_token
+      : '';
+
+  const headerSession =
+    typeof req.headers['x-session-token'] === 'string'
+      ? req.headers['x-session-token'].trim()
+      : '';
+  const cookieSession =
+    typeof req.cookies?.lms_session_token === 'string'
+      ? req.cookies.lms_session_token
+      : '';
+
+  return {
+    accessToken: cookieAccess || bearerToken,
+    sessionToken: cookieSession || headerSession,
+  };
+}
+
+function csrfProtection(req: Request, res: Response, next: NextFunction) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    return next();
+  }
+  const xrw = req.get('X-Requested-With');
+  if (xrw === 'XMLHttpRequest') {
+    return next();
+  }
+  const origin = req.get('Origin');
+  const host = req.get('X-Forwarded-Host') || req.get('Host');
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === host) return next();
+    } catch {
+      // fall through
+    }
+  }
+  return res.status(403).json({ error: 'Invalid request origin.' });
+}
+
+function formatSupabaseError(
+  context: string,
+  err: { code?: string; message?: string; details?: string; hint?: string }
+): string {
+  const codePart = err.code ? ` [${err.code}]` : '';
+  const detailPart = err.details ? ` (${err.details})` : '';
+  const hintPart = err.hint ? ` — ${err.hint}` : '';
+  return `${context}${codePart}: ${err.message || 'Unknown database error'}${detailPart}${hintPart}`;
+}
+
+function isMissingColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    /column .* does not exist|could not find the .* column/i.test(err.message || '')
+  );
+}
+
+function deriveUserStatus(row: Record<string, unknown>): 'active' | 'pending' | 'blocked' {
+  if (typeof row.status === 'string' && ['active', 'pending', 'blocked'].includes(row.status)) {
+    return row.status as 'active' | 'pending' | 'blocked';
+  }
+  if (row.is_active === false) return 'blocked';
+  if (row.is_approved === false) return 'pending';
+  return 'active';
+}
+
+function normalizeUserRow(row: Record<string, unknown>): UserProfile {
+  const id = String(row.id || '');
+  const status = deriveUserStatus(row);
+  return {
+    id,
+    student_code: String(
+      row.student_code || (id ? `STU-${id.slice(0, 6).toUpperCase()}` : '')
+    ),
+    full_name: String(row.full_name || row.name || row.email || 'User'),
+    email: String(row.email || ''),
+    phone: String(row.phone || row.phone_number || row.whatsapp || ''),
+    school: String(row.school || ''),
+    district: String(row.district || ''),
+    role: row.role === 'admin' ? 'admin' : 'student',
+    status,
+    active_session_id:
+      typeof row.active_session_id === 'string' ? row.active_session_id : null,
+    tute_dispatch_status:
+      row.tute_dispatch_status === 'dispatched' ? 'dispatched' : 'not_dispatched',
+    tute_tracking_url:
+      typeof row.tute_tracking_url === 'string' ? row.tute_tracking_url : null,
+    last_paper_score:
+      typeof row.last_paper_score === 'number' ? row.last_paper_score : null,
+    last_paper_rank:
+      typeof row.last_paper_rank === 'number' ? row.last_paper_rank : null,
+    created_at: typeof row.created_at === 'string' ? row.created_at : undefined,
+  };
+}
+
+async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  try {
+    if (!checkSupabaseAdminConfigured()) {
+      return res.status(503).json({
+        error: 'Supabase environment variables are not configured on the server.',
+        code: 'NOT_CONFIGURED',
+      });
+    }
+
+    const { accessToken, sessionToken } = extractTokens(req);
+    if (!accessToken) {
+      return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+    }
+
+    const admin = requireSupabaseAdmin();
+    const { data: authData, error: authError } = await admin.auth.getUser(accessToken);
+    if (authError || !authData?.user) {
+      clearAuthCookies(req, res);
+      return res.status(401).json({ error: 'Session expired. Please sign in again.', code: 'UNAUTHENTICATED' });
+    }
+
+    const { data: rawUserRow, error: userError } = await admin
+      .schema('public')
+      .from('users')
+      .select('*')
+      .eq('id', authData.user.id)
+      .maybeSingle();
+
+    if (userError) {
+      console.error('[AUTH] Error querying public.users:', {
+        authUserId: authData.user.id,
+        code: userError.code,
+        message: userError.message,
+        details: userError.details,
+        hint: userError.hint,
+      });
+      clearAuthCookies(req, res);
+      return res.status(500).json({
+        error: formatSupabaseError('Database error reading public.users', userError),
+      });
+    }
+
+    if (!rawUserRow) {
+      clearAuthCookies(req, res);
+      return res.status(403).json({
+        error: `User profile not found in public.users for Auth ID ${authData.user.id}.`,
+      });
+    }
+
+    const userProfile = normalizeUserRow(rawUserRow as Record<string, unknown>);
+
+    if (userProfile.status === 'blocked') {
+      clearAuthCookies(req, res);
+      return res.status(403).json({ error: 'Your account has been suspended. Contact support.' });
+    }
+
+    if (userProfile.status === 'pending') {
+      clearAuthCookies(req, res);
+      return res.status(403).json({ error: 'Your account is pending administrator approval.' });
+    }
+
+    // Single Device / Session Lock verification for students
+    if (userProfile.role === 'student') {
+      if (
+        !sessionToken ||
+        !userProfile.active_session_id ||
+        userProfile.active_session_id !== sessionToken
+      ) {
+        clearAuthCookies(req, res);
+        return res.status(401).json({
+          error: 'Your account was signed in on another device.',
+          code: 'LOGGED_IN_ELSEWHERE',
+        });
+      }
+    }
+
+    req.authUser = userProfile;
+    req.accessToken = accessToken;
+    req.sessionToken = sessionToken;
+    return next();
+  } catch (err) {
+    console.error('Auth verification error:', err);
+    return res.status(500).json({ error: 'Unable to verify session.' });
+  }
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  return requireAuth(req, res, () => {
+    if (req.authUser?.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator privileges required.' });
+    }
+    return next();
+  });
+}
+
+function requireStudent(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  return requireAuth(req, res, () => {
+    if (req.authUser?.role !== 'student') {
+      return res.status(403).json({ error: 'Student account required.' });
+    }
+    return next();
+  });
+}
+
+function extractBrandingKeyFromUrl(url: string | null | undefined): string | null {
+  if (!url || typeof url !== 'string') return null;
+  const match = url.match(/^\/api\/public\/branding\/asset\?key=(branding(?:%2F|\/)[a-zA-Z0-9._-]+)$/);
+  if (!match) return null;
+  return decodeURIComponent(match[1]);
+}
+
+function normalizeSiteSettingsRow(raw: Record<string, unknown> | null | undefined): SiteSettings {
+  if (!raw) return DEFAULT_SETTINGS;
+
+  let parsedBank: Record<string, unknown> = {};
+  if (typeof raw.bank_details === 'object' && raw.bank_details !== null) {
+    parsedBank = raw.bank_details as Record<string, unknown>;
+  } else if (typeof raw.bank_details === 'string' && raw.bank_details.trim()) {
+    try {
+      const obj = JSON.parse(raw.bank_details);
+      if (obj && typeof obj === 'object') parsedBank = obj as Record<string, unknown>;
+    } catch {
+      parsedBank = { instructions: raw.bank_details };
+    }
+  }
+
+  const pickStr = (...vals: unknown[]): string => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
+
+  return {
+    id: typeof raw.id === 'number' ? raw.id : 1,
+    site_name:
+      pickStr(raw.site_name, raw.academy_name, raw.title, raw.name) ||
+      DEFAULT_SETTINGS.site_name,
+    logo_url: pickStr(raw.logo_url, raw.logo),
+    favicon_url: pickStr(raw.favicon_url, raw.favicon),
+    support_whatsapp:
+      pickStr(
+        raw.support_whatsapp,
+        raw.whatsapp_url,
+        raw.whatsapp_link,
+        raw.whatsapp_number
+      ) || DEFAULT_SETTINGS.support_whatsapp,
+    instructor_name:
+      pickStr(raw.instructor_name, raw.teacher_name) ||
+      DEFAULT_SETTINGS.instructor_name,
+    current_month:
+      pickStr(raw.current_month, raw.active_month) ||
+      DEFAULT_SETTINGS.current_month,
+    bank_details: {
+      bankName:
+        pickStr(parsedBank.bankName, parsedBank.bank_name, raw.bank_name) ||
+        DEFAULT_SETTINGS.bank_details.bankName,
+      branchName:
+        pickStr(parsedBank.branchName, parsedBank.branch_name, raw.branch_name) ||
+        DEFAULT_SETTINGS.bank_details.branchName,
+      accountName:
+        pickStr(parsedBank.accountName, parsedBank.account_name, raw.account_name) ||
+        DEFAULT_SETTINGS.bank_details.accountName,
+      accountNumber:
+        pickStr(parsedBank.accountNumber, parsedBank.account_number, raw.account_number) ||
+        DEFAULT_SETTINGS.bank_details.accountNumber,
+      instructions:
+        pickStr(
+          parsedBank.instructions,
+          parsedBank.payment_instructions,
+          raw.payment_instructions
+        ) || DEFAULT_SETTINGS.bank_details.instructions,
+    },
+  };
+}
+
+async function fetchSiteSettings(): Promise<SiteSettings> {
+  if (!checkSupabaseAdminConfigured()) {
+    return DEFAULT_SETTINGS;
+  }
+  const admin = requireSupabaseAdmin();
+  const { data, error } = await admin
+    .schema('public')
+    .from('site_settings')
+    .select('*')
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    console.error('[SETTINGS] Error reading public.site_settings:', error.message);
+    return DEFAULT_SETTINGS;
+  }
+  if (!data) {
+    return DEFAULT_SETTINGS;
+  }
+  return normalizeSiteSettingsRow(data as Record<string, unknown>);
+}
+
+async function saveSiteSettingsRecord(input: {
+  site_name?: string;
+  logo_url?: string;
+  favicon_url?: string;
+  support_whatsapp?: string;
+  instructor_name?: string;
+  current_month?: string;
+  bank_details?: SiteSettings['bank_details'];
+}): Promise<SiteSettings> {
+  const admin = requireSupabaseAdmin();
+  const { data: existingRow, error: readErr } = await admin
+    .schema('public')
+    .from('site_settings')
+    .select('*')
+    .limit(1)
+    .maybeSingle();
+
+  if (readErr) {
+    throw new Error(formatSupabaseError('Unable to read public.site_settings', readErr));
+  }
+
+  const currentNormalized = normalizeSiteSettingsRow(
+    existingRow as Record<string, unknown> | null
+  );
+
+  const merged: SiteSettings = {
+    ...currentNormalized,
+    site_name:
+      input.site_name !== undefined
+        ? input.site_name.trim() || currentNormalized.site_name
+        : currentNormalized.site_name,
+    logo_url: input.logo_url !== undefined ? input.logo_url : currentNormalized.logo_url,
+    favicon_url:
+      input.favicon_url !== undefined ? input.favicon_url : currentNormalized.favicon_url,
+    support_whatsapp:
+      input.support_whatsapp !== undefined
+        ? input.support_whatsapp
+        : currentNormalized.support_whatsapp,
+    instructor_name:
+      input.instructor_name !== undefined
+        ? input.instructor_name.trim()
+        : currentNormalized.instructor_name,
+    current_month:
+      input.current_month !== undefined
+        ? input.current_month.trim() || currentNormalized.current_month
+        : currentNormalized.current_month,
+    bank_details: input.bank_details
+      ? {
+          bankName: String(input.bank_details.bankName || '').trim(),
+          branchName: String(input.bank_details.branchName || '').trim(),
+          accountName: String(input.bank_details.accountName || '').trim(),
+          accountNumber: String(input.bank_details.accountNumber || '').trim(),
+          instructions: String(input.bank_details.instructions || '').trim(),
+        }
+      : currentNormalized.bank_details,
+  };
+
+  if (existingRow) {
+    const keys = new Set(Object.keys(existingRow as Record<string, unknown>));
+    const updatePayload: Record<string, unknown> = {};
+
+    if (keys.has('site_name')) updatePayload.site_name = merged.site_name;
+    else if (keys.has('academy_name')) updatePayload.academy_name = merged.site_name;
+    else if (keys.has('title')) updatePayload.title = merged.site_name;
+    else if (keys.has('name')) updatePayload.name = merged.site_name;
+
+    if (keys.has('logo_url')) updatePayload.logo_url = merged.logo_url;
+    else if (keys.has('logo')) updatePayload.logo = merged.logo_url;
+
+    if (keys.has('favicon_url')) updatePayload.favicon_url = merged.favicon_url;
+    else if (keys.has('favicon')) updatePayload.favicon = merged.favicon_url;
+
+    if (keys.has('support_whatsapp')) updatePayload.support_whatsapp = merged.support_whatsapp;
+    else if (keys.has('whatsapp_url')) updatePayload.whatsapp_url = merged.support_whatsapp;
+    else if (keys.has('whatsapp_link')) updatePayload.whatsapp_link = merged.support_whatsapp;
+    else if (keys.has('whatsapp_number')) updatePayload.whatsapp_number = merged.support_whatsapp;
+
+    if (keys.has('instructor_name')) updatePayload.instructor_name = merged.instructor_name;
+    else if (keys.has('teacher_name')) updatePayload.teacher_name = merged.instructor_name;
+
+    if (keys.has('current_month')) updatePayload.current_month = merged.current_month;
+    else if (keys.has('active_month')) updatePayload.active_month = merged.current_month;
+
+    if (keys.has('bank_details')) {
+      updatePayload.bank_details =
+        typeof (existingRow as Record<string, unknown>).bank_details === 'string'
+          ? JSON.stringify(merged.bank_details)
+          : merged.bank_details;
+    } else {
+      if (keys.has('bank_name')) updatePayload.bank_name = merged.bank_details.bankName;
+      if (keys.has('branch_name')) updatePayload.branch_name = merged.bank_details.branchName;
+      if (keys.has('account_name')) updatePayload.account_name = merged.bank_details.accountName;
+      if (keys.has('account_number')) updatePayload.account_number = merged.bank_details.accountNumber;
+      if (keys.has('payment_instructions')) updatePayload.payment_instructions = merged.bank_details.instructions;
+    }
+
+    if (keys.has('updated_at')) updatePayload.updated_at = new Date().toISOString();
+
+    const rowId = (existingRow as Record<string, unknown>).id;
+    const { data: updated, error: updErr } = await admin
+      .schema('public')
+      .from('site_settings')
+      .update(updatePayload)
+      .eq('id', rowId)
+      .select('*')
+      .single();
+
+    if (updErr) {
+      throw new Error(formatSupabaseError('Unable to update public.site_settings', updErr));
+    }
+    return normalizeSiteSettingsRow(updated as Record<string, unknown>);
+  }
+
+  // Table is empty: insert canonical row, stripping any optional column not present in user's table
+  const insertPayload: Record<string, unknown> = {
+    site_name: merged.site_name,
+    logo_url: merged.logo_url,
+    favicon_url: merged.favicon_url,
+    support_whatsapp: merged.support_whatsapp,
+    instructor_name: merged.instructor_name,
+    current_month: merged.current_month,
+    bank_details: merged.bank_details,
+    updated_at: new Date().toISOString(),
+  };
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const { data: inserted, error: insErr } = await admin
+      .schema('public')
+      .from('site_settings')
+      .insert(insertPayload)
+      .select('*')
+      .single();
+
+    if (!insErr && inserted) {
+      return normalizeSiteSettingsRow(inserted as Record<string, unknown>);
+    }
+
+    const colMatch = insErr?.message?.match(/'([a-zA-Z0-9_]+)' column|column "([a-zA-Z0-9_]+)"/i);
+    const missingCol = colMatch?.[1] || colMatch?.[2];
+    if (insErr && isMissingColumnError(insErr) && missingCol && missingCol in insertPayload) {
+      delete insertPayload[missingCol];
+      continue;
+    }
+    throw new Error(formatSupabaseError('Unable to save public.site_settings', insErr || {}));
+  }
+
+  return merged;
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '2mb' }));
+  app.use(cookieParser());
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
+  app.use('/api', csrfProtection);
+
+  // =========================================================================
+  // PUBLIC ROUTES
+  // =========================================================================
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      supabaseConfigured: checkSupabaseConfigured() && checkSupabaseAdminConfigured(),
+      r2Configured: checkR2Configured(),
+    });
+  });
+
+  app.get('/api/public/settings', async (_req, res) => {
+    const supabaseReady = checkSupabaseConfigured() && checkSupabaseAdminConfigured();
+    const r2Ready = checkR2Configured();
+    try {
+      const settings = await fetchSiteSettings();
+      res.json({
+        settings,
+        configStatus: {
+          supabaseConfigured: supabaseReady,
+          r2Configured: r2Ready,
+        },
+      });
+    } catch (err) {
+      console.error('Failed to load site settings:', err);
+      res.json({
+        settings: DEFAULT_SETTINGS,
+        configStatus: {
+          supabaseConfigured: supabaseReady,
+          r2Configured: r2Ready,
+        },
+      });
+    }
+  });
+
+  // Public branding asset proxy (serves uploaded logo & favicon from R2 without exposing credentials)
+  app.get('/api/public/branding/asset', async (req, res) => {
+    try {
+      const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+      if (!/^branding\/[a-zA-Z0-9._-]+$/.test(key)) {
+        return res.status(400).json({ error: 'Invalid asset key.' });
+      }
+      const asset = await getBrandingAssetFromR2(key);
+      const safeType = ALLOWED_BRANDING_MIME_TYPES.has(asset.contentType)
+        ? asset.contentType
+        : 'application/octet-stream';
+      res.setHeader('Content-Type', safeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      return res.send(asset.buffer);
+    } catch (err) {
+      console.error('Branding asset fetch error:', err);
+      return res.status(404).end();
+    }
+  });
+
+  // =========================================================================
+  // AUTH ROUTES (Supabase Auth + Single Device Session Lock)
+  // =========================================================================
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      if (!checkSupabaseConfigured() || !checkSupabaseAdminConfigured()) {
+        return res.status(503).json({
+          error:
+            'Supabase credentials are not configured yet. Set NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY in your environment.',
+        });
+      }
+
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!email || !password) {
+        return res.status(400).json({ error: 'Email and password are required.' });
+      }
+
+      const client = requireSupabaseClient();
+      const admin = requireSupabaseAdmin();
+
+      const { data: signInData, error: signInError } = await client.auth.signInWithPassword({
+        email,
+        password,
+      });
+
+      if (signInError || !signInData.session || !signInData.user) {
+        return res.status(401).json({ error: 'Invalid email or password.' });
+      }
+
+      const authUserId = signInData.user.id;
+
+      const { data: rawUserRow, error: profileErr } = await admin
+        .schema('public')
+        .from('users')
+        .select('*')
+        .eq('id', authUserId)
+        .maybeSingle();
+
+      if (profileErr) {
+        console.error('[LOGIN] Supabase error querying public.users:', {
+          authUserId,
+          email,
+          code: profileErr.code,
+          message: profileErr.message,
+          details: profileErr.details,
+          hint: profileErr.hint,
+        });
+        return res.status(500).json({
+          error: formatSupabaseError('Supabase error querying public.users', profileErr),
+        });
+      }
+
+      if (!rawUserRow) {
+        // Check if a row exists with the same email but a mismatched UUID so we can report the exact cause
+        const { data: emailMatch, error: emailLookupErr } = await admin
+          .schema('public')
+          .from('users')
+          .select('id, email')
+          .ilike('email', email)
+          .maybeSingle();
+
+        console.error('[LOGIN] No public.users row matched authUser.id:', {
+          authUserId,
+          email,
+          emailMatchId: emailMatch?.id || null,
+          emailLookupErr: emailLookupErr?.message || null,
+        });
+
+        if (emailMatch && emailMatch.id !== authUserId) {
+          return res.status(403).json({
+            error: `Row found in public.users for ${email}, but its id (${emailMatch.id}) does not match Supabase Auth user id (${authUserId}). Update public.users.id to match auth.users.id.`,
+          });
+        }
+
+        return res.status(403).json({
+          error: `No row found in public.users for Auth user id ${authUserId} (${email}). Confirm the row exists in public.users and that SUPABASE_SECRET_KEY is your project's secret/service_role key (not the publishable key).`,
+        });
+      }
+
+      const userProfile = normalizeUserRow(rawUserRow as Record<string, unknown>);
+
+      if (userProfile.status === 'blocked') {
+        return res.status(403).json({
+          error: 'Your account is currently inactive or blocked. Contact academy support.',
+        });
+      }
+
+      if (userProfile.status === 'pending') {
+        return res.status(403).json({
+          error: 'Your registration is awaiting administrator approval.',
+        });
+      }
+
+      // Single Device / Session Lock: generate fresh UUID and overwrite active_session_id
+      const sessionToken = crypto.randomUUID();
+      const { error: sessionUpdateErr } = await admin
+        .schema('public')
+        .from('users')
+        .update({ active_session_id: sessionToken })
+        .eq('id', userProfile.id);
+
+      if (sessionUpdateErr) {
+        console.error('[LOGIN] Failed to persist active_session_id:', {
+          userId: userProfile.id,
+          code: sessionUpdateErr.code,
+          message: sessionUpdateErr.message,
+          details: sessionUpdateErr.details,
+          hint: sessionUpdateErr.hint,
+        });
+
+        // Allow admins to proceed if active_session_id column hasn't been added yet; enforce for students
+        if (!(userProfile.role === 'admin' && isMissingColumnError(sessionUpdateErr))) {
+          return res.status(500).json({
+            error: formatSupabaseError(
+              'Unable to save active_session_id on public.users (run ALTER TABLE public.users ADD COLUMN IF NOT EXISTS active_session_id TEXT;)',
+              sessionUpdateErr
+            ),
+          });
+        }
+      }
+
+      const accessToken = signInData.session.access_token;
+      setAuthCookies(req, res, accessToken, sessionToken);
+
+      return res.json({
+        user: { ...userProfile, active_session_id: sessionToken },
+        accessToken,
+        sessionToken,
+      });
+    } catch (err) {
+      console.error('Login error:', err);
+      const message = err instanceof Error ? err.message : 'Sign-in failed due to a server error.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/auth/register', async (req, res) => {
+    try {
+      if (!checkSupabaseAdminConfigured()) {
+        return res.status(503).json({ error: 'Supabase is not configured.' });
+      }
+
+      const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+      const school = typeof req.body?.school === 'string' ? req.body.school.trim() : '';
+      const district = typeof req.body?.district === 'string' ? req.body.district.trim() : '';
+
+      if (!fullName || !email || password.length < 6 || !phone) {
+        return res.status(400).json({
+          error: 'Full name, valid email, phone number, and a password (min 6 characters) are required.',
+        });
+      }
+
+      const admin = requireSupabaseAdmin();
+      const { data: createdAuth, error: authErr } = await admin.auth.admin.createUser({
+        email,
+        password,
+        email_confirm: true,
+        user_metadata: { full_name: fullName },
+      });
+
+      if (authErr || !createdAuth?.user) {
+        return res.status(400).json({
+          error: authErr?.message || 'Unable to register account.',
+        });
+      }
+
+      const year = new Date().getFullYear();
+      const randomNum = Math.floor(1000 + Math.random() * 9000);
+      const studentCode = `STU-${year}-${randomNum}`;
+
+      let { error: insertErr } = await admin.schema('public').from('users').insert({
+        id: createdAuth.user.id,
+        student_code: studentCode,
+        full_name: fullName,
+        email,
+        phone,
+        school,
+        district,
+        role: 'student',
+        status: 'pending',
+        tute_dispatch_status: 'not_dispatched',
+      });
+
+      // Fallback for existing public.users tables using is_approved / is_active instead of status
+      if (insertErr && isMissingColumnError(insertErr)) {
+        const retry = await admin.schema('public').from('users').insert({
+          id: createdAuth.user.id,
+          full_name: fullName,
+          email,
+          phone,
+          role: 'student',
+          is_approved: false,
+          is_active: true,
+        });
+        insertErr = retry.error;
+      }
+
+      if (insertErr) {
+        await admin.auth.admin.deleteUser(createdAuth.user.id).catch(() => {});
+        return res.status(400).json({
+          error: formatSupabaseError('Failed to create public.users record', insertErr),
+        });
+      }
+
+      return res.status(201).json({
+        message: 'Registration received. Your account will be active once approved by the academy.',
+        studentCode,
+      });
+    } catch (err) {
+      console.error('Register error:', err);
+      return res.status(500).json({ error: 'Registration failed.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req: AuthenticatedRequest, res) => {
+    try {
+      const { accessToken, sessionToken } = extractTokens(req);
+      if (checkSupabaseAdminConfigured() && accessToken && sessionToken) {
+        const admin = requireSupabaseAdmin();
+        const { data } = await admin.auth.getUser(accessToken);
+        if (data?.user) {
+          await admin
+            .from('users')
+            .update({ active_session_id: null })
+            .eq('id', data.user.id)
+            .eq('active_session_id', sessionToken);
+        }
+      }
+    } catch {
+      // Proceed with clearing cookies even if token expired
+    }
+    clearAuthCookies(req, res);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.authUser });
+  });
+
+  // =========================================================================
+  // STUDENT ROUTES (Strictly Batch-Filtered via enrollments)
+  // =========================================================================
+  app.get('/api/student/dashboard', requireStudent, async (req: AuthenticatedRequest, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const userId = req.authUser!.id;
+
+      const { data: enrollments, error: enrollErr } = await admin
+        .from('enrollments')
+        .select('batch_id')
+        .eq('user_id', userId);
+
+      if (enrollErr) throw enrollErr;
+
+      const batchIds = (enrollments || []).map((e) => e.batch_id as string);
+
+      const [batchesRes, liveRes, noticesRes, lessonsRes, paymentsRes] = await Promise.all([
+        batchIds.length > 0
+          ? admin.from('batches').select('*').in('id', batchIds).order('name')
+          : Promise.resolve({ data: [], error: null }),
+        batchIds.length > 0
+          ? admin
+              .from('live_classes')
+              .select('*')
+              .in('batch_id', batchIds)
+              .order('scheduled_at', { ascending: true })
+          : Promise.resolve({ data: [], error: null }),
+        batchIds.length > 0
+          ? admin
+              .from('notices')
+              .select('*')
+              .in('batch_id', batchIds)
+              .order('created_at', { ascending: false })
+              .limit(10)
+          : Promise.resolve({ data: [], error: null }),
+        batchIds.length > 0
+          ? admin
+              .from('lessons')
+              .select('*')
+              .in('batch_id', batchIds)
+              .order('created_at', { ascending: false })
+          : Promise.resolve({ data: [], error: null }),
+        admin
+          .from('payments')
+          .select('*')
+          .eq('user_id', userId)
+          .order('created_at', { ascending: false }),
+      ]);
+
+      const batchMap = new Map<string, string>();
+      (batchesRes.data || []).forEach((b) => batchMap.set(b.id, b.name));
+
+      res.json({
+        profile: req.authUser,
+        enrolledBatches: batchesRes.data || [],
+        liveClasses: (liveRes.data || []).map((lc) => ({
+          ...lc,
+          batch_name: batchMap.get(lc.batch_id) || 'Enrolled Batch',
+        })),
+        notices: (noticesRes.data || []).map((n) => ({
+          ...n,
+          batch_name: batchMap.get(n.batch_id) || 'Enrolled Batch',
+        })),
+        lessons: (lessonsRes.data || []).map((l) => ({
+          ...l,
+          batch_name: batchMap.get(l.batch_id) || 'Enrolled Batch',
+        })),
+        payments: (paymentsRes.data || []).map((p) => ({
+          ...p,
+          batch_name: batchMap.get(p.batch_id) || 'Batch',
+        })),
+      });
+    } catch (err) {
+      console.error('Student dashboard fetch error:', err);
+      res.status(500).json({ error: 'Failed to load student dashboard data.' });
+    }
+  });
+
+  app.get('/api/student/lessons/:id', requireStudent, async (req: AuthenticatedRequest, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const userId = req.authUser!.id;
+      const lessonId = req.params.id;
+
+      const { data: lesson, error: lessonErr } = await admin
+        .from('lessons')
+        .select('*')
+        .eq('id', lessonId)
+        .single();
+
+      if (lessonErr || !lesson) {
+        return res.status(404).json({ error: 'Lesson not found.' });
+      }
+
+      // Enforce strict enrollment check
+      const { data: enrollment } = await admin
+        .from('enrollments')
+        .select('id')
+        .eq('user_id', userId)
+        .eq('batch_id', lesson.batch_id)
+        .maybeSingle();
+
+      if (!enrollment) {
+        return res.status(403).json({ error: 'You are not enrolled in this batch.' });
+      }
+
+      const { data: batch } = await admin
+        .from('batches')
+        .select('*')
+        .eq('id', lesson.batch_id)
+        .single();
+
+      return res.json({
+        lesson: { ...lesson, batch_name: batch?.name || 'Batch' },
+        batch,
+      });
+    } catch (err) {
+      console.error('Lesson detail error:', err);
+      return res.status(500).json({ error: 'Failed to load lesson.' });
+    }
+  });
+
+  app.post(
+    '/api/student/payments/upload',
+    requireStudent,
+    upload.single('slip'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const admin = requireSupabaseAdmin();
+        const userId = req.authUser!.id;
+        const batchId = typeof req.body?.batchId === 'string' ? req.body.batchId.trim() : '';
+        const month = typeof req.body?.month === 'string' ? req.body.month.trim() : '';
+        const referenceNo =
+          typeof req.body?.referenceNo === 'string' ? req.body.referenceNo.trim() : '';
+
+        if (!batchId || !month) {
+          return res.status(400).json({ error: 'Batch and month are required.' });
+        }
+        if (!req.file) {
+          return res.status(400).json({ error: 'Please attach a bank transfer slip image or PDF.' });
+        }
+
+        // Verify enrollment & authoritative batch fee
+        const { data: enrollment } = await admin
+          .from('enrollments')
+          .select('id')
+          .eq('user_id', userId)
+          .eq('batch_id', batchId)
+          .maybeSingle();
+
+        if (!enrollment) {
+          return res.status(403).json({ error: 'You can only upload payments for enrolled batches.' });
+        }
+
+        const { data: batch, error: batchErr } = await admin
+          .from('batches')
+          .select('id, name, monthly_fee')
+          .eq('id', batchId)
+          .single();
+
+        if (batchErr || !batch) {
+          return res.status(404).json({ error: 'Selected batch not found.' });
+        }
+
+        // Upload slip to Cloudflare R2
+        const uploaded = await uploadSlipToR2({
+          buffer: req.file.buffer,
+          originalName: req.file.originalname,
+          contentType: req.file.mimetype,
+        });
+
+        const { data: paymentRow, error: insertErr } = await admin
+          .from('payments')
+          .insert({
+            user_id: userId,
+            batch_id: batch.id,
+            month,
+            amount: batch.monthly_fee,
+            reference_no: referenceNo || 'BANK-TRANSFER',
+            slip_key: uploaded.key,
+            slip_file_name: uploaded.fileName,
+            status: 'pending',
+          })
+          .select('*')
+          .single();
+
+        if (insertErr) {
+          await deleteSlipFromR2(uploaded.key).catch(() => {});
+          throw insertErr;
+        }
+
+        return res.status(201).json({
+          payment: { ...paymentRow, batch_name: batch.name },
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to upload bank slip.';
+        console.error('Slip upload error:', err);
+        return res.status(400).json({ error: message });
+      }
+    }
+  );
+
+  // Presigned R2 Slip URL (Admin can view any; Student can only view their own)
+  app.get('/api/payments/:id/slip-url', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { data: payment, error } = await admin
+        .from('payments')
+        .select('id, user_id, slip_key')
+        .eq('id', req.params.id)
+        .single();
+
+      if (error || !payment) {
+        return res.status(404).json({ error: 'Payment record not found.' });
+      }
+
+      if (req.authUser!.role !== 'admin' && payment.user_id !== req.authUser!.id) {
+        return res.status(403).json({ error: 'Unauthorized slip access.' });
+      }
+
+      const url = await getSlipSignedUrl(payment.slip_key, 300);
+      return res.json({ url });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to load payment receipt.';
+      return res.status(400).json({ error: message });
+    }
+  });
+
+  // =========================================================================
+  // ADMIN ROUTES (requireAdmin enforced on every endpoint)
+  // =========================================================================
+  app.get('/api/admin/bootstrap', requireAdmin, async (_req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const [
+        settings,
+        batchesRes,
+        enrollmentsRes,
+        liveRes,
+        noticesRes,
+        lessonsRes,
+        usersRes,
+        paymentsRes,
+      ] = await Promise.all([
+        fetchSiteSettings(),
+        admin.from('batches').select('*').order('created_at', { ascending: false }),
+        admin.from('enrollments').select('user_id, batch_id'),
+        admin.from('live_classes').select('*').order('scheduled_at', { ascending: true }),
+        admin.from('notices').select('*').order('created_at', { ascending: false }),
+        admin.from('lessons').select('*').order('created_at', { ascending: false }),
+        admin
+          .from('users')
+          .select('*')
+          .eq('role', 'student')
+          .order('created_at', { ascending: false }),
+        admin.from('payments').select('*').order('created_at', { ascending: false }),
+      ]);
+
+      const batchMap = new Map<string, string>();
+      const batchEnrollCounts = new Map<string, number>();
+      const studentBatchesMap = new Map<string, string[]>();
+
+      (batchesRes.data || []).forEach((b) => batchMap.set(b.id, b.name));
+      (enrollmentsRes.data || []).forEach((e) => {
+        batchEnrollCounts.set(e.batch_id, (batchEnrollCounts.get(e.batch_id) || 0) + 1);
+        const list = studentBatchesMap.get(e.user_id) || [];
+        list.push(e.batch_id);
+        studentBatchesMap.set(e.user_id, list);
+      });
+
+      const normalizedUsers = (usersRes.data || []).map((u) =>
+        normalizeUserRow(u as Record<string, unknown>)
+      );
+      const userMap = new Map<string, UserProfile>();
+      normalizedUsers.forEach((u) => userMap.set(u.id, u));
+
+      // Compute current month card status per student per batch
+      const currentMonth = settings.current_month;
+      const cardStatusByUser = new Map<string, Record<string, 'paid' | 'pending' | 'unpaid'>>();
+
+      (paymentsRes.data || []).forEach((p) => {
+        if (p.month !== currentMonth) return;
+        const map = cardStatusByUser.get(p.user_id) || {};
+        if (p.status === 'approved') {
+          map[p.batch_id] = 'paid';
+        } else if (p.status === 'pending' && map[p.batch_id] !== 'paid') {
+          map[p.batch_id] = 'pending';
+        }
+        cardStatusByUser.set(p.user_id, map);
+      });
+
+      res.json({
+        siteSettings: settings,
+        batches: (batchesRes.data || []).map((b) => ({
+          ...b,
+          enrolled_count: batchEnrollCounts.get(b.id) || 0,
+        })),
+        liveClasses: (liveRes.data || []).map((lc) => ({
+          ...lc,
+          batch_name: batchMap.get(lc.batch_id) || 'Batch',
+        })),
+        notices: (noticesRes.data || []).map((n) => ({
+          ...n,
+          batch_name: batchMap.get(n.batch_id) || 'Batch',
+        })),
+        lessons: (lessonsRes.data || []).map((l) => ({
+          ...l,
+          batch_name: batchMap.get(l.batch_id) || 'Batch',
+        })),
+        students: normalizedUsers.map((u) => ({
+          ...u,
+          enrolled_batch_ids: studentBatchesMap.get(u.id) || [],
+          monthly_card_status: cardStatusByUser.get(u.id) || {},
+        })),
+        payments: (paymentsRes.data || []).map((p) => {
+          const u = userMap.get(p.user_id);
+          return {
+            ...p,
+            batch_name: batchMap.get(p.batch_id) || 'Batch',
+            student_name: u?.full_name || 'Student',
+            student_code: u?.student_code || p.user_id.slice(0, 8),
+            student_phone: u?.phone || '',
+          };
+        }),
+      });
+    } catch (err) {
+      console.error('Admin bootstrap error:', err);
+      res.status(500).json({ error: 'Failed to load academy operations data.' });
+    }
+  });
+
+  // --- Batches CRUD ---
+  app.post('/api/admin/batches', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { name, exam_type, subject, instructor, monthly_fee, medium, schedule_summary } =
+        req.body || {};
+
+      const trimmedName = String(name || '').trim();
+      const trimmedSubject = String(subject || '').trim();
+      const trimmedCategory = String(exam_type || '').trim();
+
+      if (!trimmedName || !trimmedSubject) {
+        return res.status(400).json({ error: 'Batch name and subject/course are required.' });
+      }
+
+      const { data, error } = await admin
+        .from('batches')
+        .insert({
+          name: trimmedName,
+          exam_type: trimmedCategory,
+          subject: trimmedSubject,
+          instructor: String(instructor || '').trim(),
+          monthly_fee: Math.max(0, Number(monthly_fee) || 0),
+          medium: String(medium || 'English').trim(),
+          schedule_summary: String(schedule_summary || '').trim(),
+          active: true,
+        })
+        .select('*')
+        .single();
+
+      if (error) {
+        if (error.code === '23514' || error.code === '22001') {
+          return res.status(400).json({
+            error:
+              'Your database batches table still restricts exam_type. Run: ALTER TABLE public.batches DROP CONSTRAINT IF EXISTS batches_exam_type_check; ALTER TABLE public.batches ALTER COLUMN exam_type TYPE TEXT; ALTER TABLE public.batches ALTER COLUMN exam_type DROP NOT NULL;',
+          });
+        }
+        throw error;
+      }
+      return res.status(201).json({ batch: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to create batch.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/admin/batches/:id', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const updates: Record<string, unknown> = {};
+      const allowed = ['name', 'exam_type', 'subject', 'instructor', 'monthly_fee', 'medium', 'schedule_summary', 'active'];
+      for (const field of allowed) {
+        if (req.body && field in req.body) {
+          const val = req.body[field];
+          if (field === 'monthly_fee') {
+            updates[field] = Math.max(0, Number(val) || 0);
+          } else if (typeof val === 'string') {
+            updates[field] = val.trim();
+          } else {
+            updates[field] = val;
+          }
+        }
+      }
+      const { data, error } = await admin
+        .from('batches')
+        .update(updates)
+        .eq('id', req.params.id)
+        .select('*')
+        .single();
+
+      if (error) {
+        if (error.code === '23514' || error.code === '22001') {
+          return res.status(400).json({
+            error:
+              'Your database batches table still restricts exam_type. Run: ALTER TABLE public.batches DROP CONSTRAINT IF EXISTS batches_exam_type_check; ALTER TABLE public.batches ALTER COLUMN exam_type TYPE TEXT; ALTER TABLE public.batches ALTER COLUMN exam_type DROP NOT NULL;',
+          });
+        }
+        throw error;
+      }
+      return res.json({ batch: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update batch.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/admin/batches/:id', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { error } = await admin.from('batches').delete().eq('id', req.params.id);
+      if (error) throw error;
+      return res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete batch.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- Flexible Live Classes (Regular, Extra, Revision, Paper Discussion + 1-Click Reschedule & Cancel) ---
+  app.post('/api/admin/live-classes', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const {
+        batch_id,
+        title,
+        topic,
+        platform,
+        meeting_url,
+        scheduled_at,
+        duration_minutes,
+        instructor,
+        session_type,
+        is_live_now,
+      } = req.body || {};
+
+      const safeUrl = sanitizeExternalUrl(meeting_url);
+      if (!batch_id || !title || !scheduled_at || !safeUrl) {
+        return res.status(400).json({
+          error: 'Batch, title, scheduled date/time, and a valid http(s) meeting URL are required.',
+        });
+      }
+
+      const validTypes = ['regular', 'extra', 'revision', 'paper_discussion'];
+      const cleanType = validTypes.includes(session_type) ? session_type : 'regular';
+
+      const { data, error } = await admin
+        .from('live_classes')
+        .insert({
+          batch_id,
+          title: String(title).trim(),
+          topic: String(topic || '').trim(),
+          platform: platform === 'YouTube Live' ? 'YouTube Live' : 'Zoom',
+          meeting_url: safeUrl,
+          scheduled_at,
+          duration_minutes: Math.max(15, Number(duration_minutes) || 120),
+          instructor: String(instructor || '').trim(),
+          session_type: cleanType,
+          status: 'scheduled',
+          is_live_now: Boolean(is_live_now),
+        })
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.status(201).json({ liveClass: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to schedule live class.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/admin/live-classes/:id', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const updates: Record<string, unknown> = {};
+      if (typeof req.body?.title === 'string') updates.title = req.body.title.trim();
+      if (typeof req.body?.topic === 'string') updates.topic = req.body.topic.trim();
+      if (typeof req.body?.instructor === 'string') updates.instructor = req.body.instructor.trim();
+      if (typeof req.body?.platform === 'string') {
+        updates.platform = req.body.platform === 'YouTube Live' ? 'YouTube Live' : 'Zoom';
+      }
+      if (typeof req.body?.meeting_url === 'string') {
+        const safeUrl = sanitizeExternalUrl(req.body.meeting_url);
+        if (!safeUrl) return res.status(400).json({ error: 'Invalid meeting URL.' });
+        updates.meeting_url = safeUrl;
+      }
+      if (typeof req.body?.duration_minutes === 'number') {
+        updates.duration_minutes = Math.max(15, req.body.duration_minutes);
+      }
+      if (
+        typeof req.body?.session_type === 'string' &&
+        ['regular', 'extra', 'revision', 'paper_discussion'].includes(req.body.session_type)
+      ) {
+        updates.session_type = req.body.session_type;
+      }
+      if (typeof req.body?.is_live_now === 'boolean') {
+        updates.is_live_now = req.body.is_live_now;
+      }
+      if (
+        typeof req.body?.status === 'string' &&
+        ['scheduled', 'rescheduled', 'cancelled', 'completed'].includes(req.body.status)
+      ) {
+        updates.status = req.body.status;
+      }
+
+      const { data, error } = await admin
+        .from('live_classes')
+        .update(updates)
+        .eq('id', req.params.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.json({ liveClass: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update live class.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // 1-Click Reschedule / Time Change
+  app.post('/api/admin/live-classes/:id/reschedule', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { new_scheduled_at, change_note } = req.body || {};
+      if (!new_scheduled_at) {
+        return res.status(400).json({ error: 'New date and time are required.' });
+      }
+
+      const { data: existing, error: fetchErr } = await admin
+        .from('live_classes')
+        .select('id, scheduled_at, original_scheduled_at')
+        .eq('id', req.params.id)
+        .single();
+
+      if (fetchErr || !existing) {
+        return res.status(404).json({ error: 'Live class not found.' });
+      }
+
+      const { data, error } = await admin
+        .from('live_classes')
+        .update({
+          original_scheduled_at: existing.original_scheduled_at || existing.scheduled_at,
+          scheduled_at: new_scheduled_at,
+          status: 'rescheduled',
+          change_note: typeof change_note === 'string' ? change_note.trim() || null : null,
+        })
+        .eq('id', req.params.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.json({ liveClass: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to reschedule class.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // Cancel Class (keeps row visible to students with reason instead of deleting)
+  app.post('/api/admin/live-classes/:id/cancel', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const changeNote =
+        typeof req.body?.change_note === 'string' ? req.body.change_note.trim() : '';
+
+      const { data, error } = await admin
+        .from('live_classes')
+        .update({
+          status: 'cancelled',
+          is_live_now: false,
+          change_note: changeNote || 'Session cancelled by instructor.',
+        })
+        .eq('id', req.params.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.json({ liveClass: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to cancel class.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/admin/live-classes/:id', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { error } = await admin.from('live_classes').delete().eq('id', req.params.id);
+      if (error) throw error;
+      return res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete live class.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- Batch Notice Board CRUD ---
+  app.post('/api/admin/notices', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { batch_id, title, message } = req.body || {};
+      if (!batch_id || !title?.trim() || !message?.trim()) {
+        return res.status(400).json({ error: 'Target batch, title, and message are required.' });
+      }
+      const { data, error } = await admin
+        .from('notices')
+        .insert({
+          batch_id,
+          title: String(title).trim(),
+          message: String(message).trim(),
+        })
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.status(201).json({ notice: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to post notice.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/admin/notices/:id', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const updates: Record<string, unknown> = {};
+      if (req.body?.batch_id) updates.batch_id = req.body.batch_id;
+      if (typeof req.body?.title === 'string') updates.title = req.body.title.trim();
+      if (typeof req.body?.message === 'string') updates.message = req.body.message.trim();
+
+      const { data, error } = await admin
+        .from('notices')
+        .update(updates)
+        .eq('id', req.params.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.json({ notice: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update notice.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/admin/notices/:id', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { error } = await admin.from('notices').delete().eq('id', req.params.id);
+      if (error) throw error;
+      return res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete notice.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- Lessons & Tutes CRUD ---
+  app.post('/api/admin/lessons', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const {
+        batch_id,
+        month,
+        lesson_number,
+        title,
+        description,
+        duration_minutes,
+        youtube_video_id,
+        tute_title,
+        drive_tute_url,
+        tute_pages,
+      } = req.body || {};
+
+      const cleanYtId = extractYouTubeId(String(youtube_video_id || ''));
+      const cleanDriveUrl = drive_tute_url ? sanitizeExternalUrl(drive_tute_url) : '';
+      if (drive_tute_url && !cleanDriveUrl) {
+        return res.status(400).json({ error: 'Invalid Google Drive URL scheme.' });
+      }
+      if (!batch_id || !month || !title || !cleanYtId) {
+        return res.status(400).json({
+          error: 'Batch, month, title, and YouTube Unlisted URL/ID are required.',
+        });
+      }
+
+      const { data, error } = await admin
+        .from('lessons')
+        .insert({
+          batch_id,
+          month: String(month).trim(),
+          lesson_number: String(lesson_number || 'L-01').trim(),
+          title: String(title).trim(),
+          description: String(description || '').trim(),
+          duration_minutes: Math.max(5, Number(duration_minutes) || 90),
+          youtube_video_id: cleanYtId,
+          tute_title: String(tute_title || '').trim(),
+          drive_tute_url: cleanDriveUrl || '',
+          tute_pages: Math.max(0, Number(tute_pages) || 0),
+        })
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.status(201).json({ lesson: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to publish lesson.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const updates: Record<string, unknown> = {};
+      if (req.body?.batch_id) updates.batch_id = req.body.batch_id;
+      if (typeof req.body?.month === 'string') updates.month = req.body.month.trim();
+      if (typeof req.body?.lesson_number === 'string') updates.lesson_number = req.body.lesson_number.trim();
+      if (typeof req.body?.title === 'string') updates.title = req.body.title.trim();
+      if (typeof req.body?.description === 'string') updates.description = req.body.description.trim();
+      if (typeof req.body?.duration_minutes === 'number') updates.duration_minutes = Math.max(5, req.body.duration_minutes);
+      if (typeof req.body?.youtube_video_id === 'string') {
+        updates.youtube_video_id = extractYouTubeId(req.body.youtube_video_id);
+      }
+      if (typeof req.body?.tute_title === 'string') updates.tute_title = req.body.tute_title.trim();
+      if (typeof req.body?.drive_tute_url === 'string') {
+        const cleanDrive = req.body.drive_tute_url.trim()
+          ? sanitizeExternalUrl(req.body.drive_tute_url)
+          : '';
+        if (req.body.drive_tute_url.trim() && !cleanDrive) {
+          return res.status(400).json({ error: 'Invalid Google Drive URL.' });
+        }
+        updates.drive_tute_url = cleanDrive || '';
+      }
+      if (typeof req.body?.tute_pages === 'number') updates.tute_pages = Math.max(0, req.body.tute_pages);
+
+      const { data, error } = await admin
+        .from('lessons')
+        .update(updates)
+        .eq('id', req.params.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.json({ lesson: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update lesson.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { error } = await admin.from('lessons').delete().eq('id', req.params.id);
+      if (error) throw error;
+      return res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete lesson.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- Students Management ---
+  async function createAdminStudentAccount(input: {
+    full_name: string;
+    email: string;
+    password: string;
+    phone: string;
+    school?: string;
+    district?: string;
+    status?: 'active' | 'pending';
+    batch_ids?: string[];
+  }): Promise<{ student: UserProfile; enrolled_batch_ids: string[] }> {
+    const admin = requireSupabaseAdmin();
+    const fullName = input.full_name.trim();
+    const email = input.email.trim().toLowerCase();
+    const password = input.password;
+    const phone = input.phone.trim();
+    const school = (input.school || '').trim();
+    const district = (input.district || '').trim();
+    const targetStatus: 'active' | 'pending' =
+      input.status === 'pending' ? 'pending' : 'active';
+
+    if (!fullName) throw new Error('Full name is required.');
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new Error('A valid email address is required.');
+    }
+    if (!password || password.length < 6) {
+      throw new Error('Password must be at least 6 characters.');
+    }
+    if (!phone) throw new Error('WhatsApp phone number is required.');
+
+    const { data: createdAuth, error: authErr } = await admin.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: { full_name: fullName },
+    });
+
+    if (authErr || !createdAuth?.user) {
+      throw new Error(authErr?.message || 'Unable to create student login.');
+    }
+
+    const userId = createdAuth.user.id;
+    const year = new Date().getFullYear();
+    const randomNum = Math.floor(1000 + Math.random() * 9000);
+    const studentCode = `STU-${year}-${randomNum}`;
+
+    const candidatePayload: Record<string, unknown> = {
+      id: userId,
+      student_code: studentCode,
+      full_name: fullName,
+      email,
+      phone,
+      school,
+      district,
+      role: 'student',
+      status: targetStatus,
+      is_approved: targetStatus === 'active',
+      is_active: true,
+      tute_dispatch_status: 'not_dispatched',
+    };
+
+    let insertedRow: Record<string, unknown> | null = null;
+    let lastInsertErr: { code?: string; message?: string; details?: string; hint?: string } | null = null;
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const { data, error } = await admin
+        .schema('public')
+        .from('users')
+        .insert(candidatePayload)
+        .select('*')
+        .single();
+
+      if (!error && data) {
+        insertedRow = data as Record<string, unknown>;
+        lastInsertErr = null;
+        break;
+      }
+
+      lastInsertErr = error;
+      const colMatch = error?.message?.match(/'([a-zA-Z0-9_]+)' column|column "([a-zA-Z0-9_]+)"/i);
+      const missingCol = colMatch?.[1] || colMatch?.[2];
+      if (error && isMissingColumnError(error) && missingCol && missingCol in candidatePayload) {
+        delete candidatePayload[missingCol];
+        continue;
+      }
+      break;
+    }
+
+    if (lastInsertErr || !insertedRow) {
+      await admin.auth.admin.deleteUser(userId).catch(() => {});
+      throw new Error(lastInsertErr?.message || 'Failed to save student record.');
+    }
+
+    const cleanBatchIds = Array.from(
+      new Set((input.batch_ids || []).filter((id) => typeof id === 'string' && id.trim()))
+    );
+    if (cleanBatchIds.length > 0) {
+      const enrollRows = cleanBatchIds.map((batch_id) => ({ user_id: userId, batch_id }));
+      const { error: enrollErr } = await admin.from('enrollments').insert(enrollRows);
+      if (enrollErr) {
+        console.error('Enrollment insert warning for new student:', enrollErr.message);
+      }
+    }
+
+    return {
+      student: normalizeUserRow(insertedRow),
+      enrolled_batch_ids: cleanBatchIds,
+    };
+  }
+
+  app.post('/api/admin/students', requireAdmin, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const result = await createAdminStudentAccount({
+        full_name: String(body.full_name || ''),
+        email: String(body.email || ''),
+        password: String(body.password || ''),
+        phone: String(body.phone || ''),
+        school: typeof body.school === 'string' ? body.school : '',
+        district: typeof body.district === 'string' ? body.district : '',
+        status: body.status === 'pending' ? 'pending' : 'active',
+        batch_ids: Array.isArray(body.batch_ids)
+          ? (body.batch_ids as unknown[]).filter((x): x is string => typeof x === 'string')
+          : [],
+      });
+
+      return res.status(201).json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to create student.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/students/bulk', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const rows = Array.isArray(req.body?.students) ? req.body.students : [];
+      const defaultBatchIds = Array.isArray(req.body?.default_batch_ids)
+        ? (req.body.default_batch_ids as unknown[]).filter((x): x is string => typeof x === 'string')
+        : [];
+
+      if (rows.length === 0) {
+        return res.status(400).json({ error: 'No student rows provided for import.' });
+      }
+      if (rows.length > 200) {
+        return res.status(400).json({ error: 'A maximum of 200 students can be imported at once.' });
+      }
+
+      const { data: allBatches } = await admin.from('batches').select('id, name');
+      const batchIdByName = new Map<string, string>();
+      const validBatchIds = new Set<string>();
+      (allBatches || []).forEach((b) => {
+        validBatchIds.add(String(b.id));
+        batchIdByName.set(String(b.name).trim().toLowerCase(), String(b.id));
+      });
+
+      const safeDefaultBatchIds = defaultBatchIds.filter((id) => validBatchIds.has(id));
+
+      let createdCount = 0;
+      const errors: Array<{ row: number; email: string; reason: string }> = [];
+
+      for (let i = 0; i < rows.length; i++) {
+        const raw = rows[i] && typeof rows[i] === 'object' ? (rows[i] as Record<string, unknown>) : {};
+        const rowNumber = typeof raw.row === 'number' ? raw.row : i + 2;
+        const email = String(raw.email || '').trim().toLowerCase();
+        const csvBatchNames = Array.isArray(raw.batch_names)
+          ? (raw.batch_names as unknown[]).map((b) => String(b).trim().toLowerCase()).filter(Boolean)
+          : [];
+        const matchedCsvBatchIds = csvBatchNames
+          .map((name) => batchIdByName.get(name))
+          .filter((id): id is string => Boolean(id));
+
+        const combinedBatchIds = Array.from(new Set([...safeDefaultBatchIds, ...matchedCsvBatchIds]));
+
+        try {
+          await createAdminStudentAccount({
+            full_name: String(raw.full_name || ''),
+            email,
+            password: String(raw.password || ''),
+            phone: String(raw.phone || ''),
+            school: String(raw.school || ''),
+            district: String(raw.district || ''),
+            status: String(raw.status || '').trim().toLowerCase() === 'pending' ? 'pending' : 'active',
+            batch_ids: combinedBatchIds,
+          });
+          createdCount += 1;
+        } catch (err) {
+          errors.push({
+            row: rowNumber,
+            email: email || '—',
+            reason: err instanceof Error ? err.message : 'Unable to add student.',
+          });
+        }
+      }
+
+      return res.json({
+        createdCount,
+        failedCount: errors.length,
+        errors,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'CSV import failed.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.put('/api/admin/students/:id/batches', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const studentId = req.params.id;
+      const batchIds = Array.isArray(req.body?.batch_ids)
+        ? (req.body.batch_ids as unknown[]).filter((x): x is string => typeof x === 'string')
+        : [];
+
+      const { error: delErr } = await admin
+        .from('enrollments')
+        .delete()
+        .eq('user_id', studentId);
+      if (delErr) throw delErr;
+
+      if (batchIds.length > 0) {
+        const rows = batchIds.map((batch_id) => ({ user_id: studentId, batch_id }));
+        const { error: insErr } = await admin.from('enrollments').insert(rows);
+        if (insErr) throw insErr;
+      }
+
+      return res.json({ ok: true, enrolled_batch_ids: batchIds });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update batch enrollment.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/admin/students/:id', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { data: existingRow, error: fetchErr } = await admin
+        .schema('public')
+        .from('users')
+        .select('*')
+        .eq('id', req.params.id)
+        .eq('role', 'student')
+        .maybeSingle();
+
+      if (fetchErr) {
+        return res.status(400).json({
+          error: formatSupabaseError('Unable to read student record', fetchErr),
+        });
+      }
+      if (!existingRow) {
+        return res.status(404).json({ error: 'Student not found.' });
+      }
+
+      const rowKeys = new Set(Object.keys(existingRow as Record<string, unknown>));
+      const updates: Record<string, unknown> = {};
+
+      if (
+        typeof req.body?.status === 'string' &&
+        ['active', 'blocked', 'pending'].includes(req.body.status)
+      ) {
+        if (rowKeys.has('status')) {
+          updates.status = req.body.status;
+        }
+        if (rowKeys.has('is_approved') || rowKeys.has('is_active')) {
+          if (req.body.status === 'active') {
+            if (rowKeys.has('is_approved')) updates.is_approved = true;
+            if (rowKeys.has('is_active')) updates.is_active = true;
+          } else if (req.body.status === 'pending') {
+            if (rowKeys.has('is_approved')) updates.is_approved = false;
+            if (rowKeys.has('is_active')) updates.is_active = true;
+          } else if (req.body.status === 'blocked') {
+            if (rowKeys.has('is_active')) updates.is_active = false;
+          }
+        }
+        if (req.body.status === 'blocked' && rowKeys.has('active_session_id')) {
+          updates.active_session_id = null;
+        }
+      }
+
+      if (
+        rowKeys.has('tute_dispatch_status') &&
+        typeof req.body?.tute_dispatch_status === 'string' &&
+        ['dispatched', 'not_dispatched'].includes(req.body.tute_dispatch_status)
+      ) {
+        updates.tute_dispatch_status = req.body.tute_dispatch_status;
+      }
+
+      if (rowKeys.has('tute_tracking_url') && 'tute_tracking_url' in (req.body || {})) {
+        const raw = req.body.tute_tracking_url;
+        if (!raw || !String(raw).trim()) {
+          updates.tute_tracking_url = null;
+        } else {
+          const safe = sanitizeExternalUrl(String(raw));
+          if (!safe) return res.status(400).json({ error: 'Invalid tracking link URL.' });
+          updates.tute_tracking_url = safe;
+        }
+      }
+
+      const { data, error } = await admin
+        .schema('public')
+        .from('users')
+        .update(updates)
+        .eq('id', req.params.id)
+        .eq('role', 'student')
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.json({ student: normalizeUserRow(data as Record<string, unknown>) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update student.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- Payments Verification ---
+  app.post('/api/admin/payments/:id/approve', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { data, error } = await admin
+        .from('payments')
+        .update({
+          status: 'approved',
+          rejection_reason: null,
+          reviewed_at: new Date().toISOString(),
+        })
+        .eq('id', req.params.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.json({ payment: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to approve payment.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/payments/:id/reject', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : 'Transfer slip could not be verified.';
+
+      const { data, error } = await admin
+        .from('payments')
+        .update({
+          status: 'rejected',
+          rejection_reason: reason,
+          reviewed_at: new Date().toISOString(),
+        })
+        .eq('id', req.params.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return res.json({ payment: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to reject payment.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/admin/payments/:id/slip', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const { data: payment, error: fetchErr } = await admin
+        .from('payments')
+        .select('id, slip_key')
+        .eq('id', req.params.id)
+        .single();
+
+      if (fetchErr || !payment) {
+        return res.status(404).json({ error: 'Payment not found.' });
+      }
+      if (payment.slip_key) {
+        await deleteSlipFromR2(payment.slip_key);
+      }
+      await admin
+        .from('payments')
+        .update({ slip_key: '', slip_file_name: 'Slip deleted' })
+        .eq('id', payment.id);
+
+      return res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete payment slip.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- White-Label Site Settings ---
+  app.post(
+    '/api/admin/site-settings/upload-asset',
+    requireAdmin,
+    brandingUpload.single('file'),
+    async (req, res) => {
+      try {
+        const kind = req.body?.kind === 'favicon' ? 'favicon' : 'logo';
+        if (!req.file) {
+          return res.status(400).json({ error: 'Please select an image file to upload.' });
+        }
+
+        const currentSettings = await fetchSiteSettings();
+        const previousUrl =
+          kind === 'favicon' ? currentSettings.favicon_url : currentSettings.logo_url;
+        const previousR2Key = extractBrandingKeyFromUrl(previousUrl);
+
+        let assetUrl = '';
+        if (checkR2Configured()) {
+          const uploaded = await uploadBrandingAssetToR2({
+            buffer: req.file.buffer,
+            kind,
+            originalName: req.file.originalname,
+            contentType: req.file.mimetype,
+          });
+          assetUrl = `/api/public/branding/asset?key=${encodeURIComponent(uploaded.key)}`;
+        } else {
+          if (req.file.buffer.length > 512 * 1024) {
+            return res.status(400).json({
+              error: 'Without Cloudflare R2 configured, uploaded branding images must be under 512 KB.',
+            });
+          }
+          assetUrl = `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`;
+        }
+
+        const savedSettings = await saveSiteSettingsRecord(
+          kind === 'favicon' ? { favicon_url: assetUrl } : { logo_url: assetUrl }
+        );
+
+        if (previousR2Key) {
+          deleteBrandingAssetFromR2(previousR2Key).catch(() => {});
+        }
+
+        return res.status(201).json({ url: assetUrl, settings: savedSettings });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to upload branding asset.';
+        return res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  app.put('/api/admin/site-settings', requireAdmin, async (req, res) => {
+    try {
+      const {
+        site_name,
+        logo_url,
+        favicon_url,
+        support_whatsapp,
+        instructor_name,
+        current_month,
+        bank_details,
+      } = req.body || {};
+
+      const cleanLogo = logo_url ? sanitizeAssetUrl(logo_url) : '';
+      const cleanFavicon = favicon_url ? sanitizeAssetUrl(favicon_url) : '';
+      const cleanWa = support_whatsapp ? sanitizeExternalUrl(support_whatsapp) : '';
+
+      if (logo_url && !cleanLogo) return res.status(400).json({ error: 'Invalid logo image.' });
+      if (favicon_url && !cleanFavicon) return res.status(400).json({ error: 'Invalid favicon image.' });
+      if (support_whatsapp && !cleanWa) return res.status(400).json({ error: 'Invalid WhatsApp URL.' });
+
+      const currentSettings = await fetchSiteSettings();
+      const prevLogoKey = extractBrandingKeyFromUrl(currentSettings.logo_url);
+      const prevFavKey = extractBrandingKeyFromUrl(currentSettings.favicon_url);
+
+      const savedSettings = await saveSiteSettingsRecord({
+        site_name: String(site_name || DEFAULT_SETTINGS.site_name).trim(),
+        logo_url: cleanLogo || '',
+        favicon_url: cleanFavicon || '',
+        support_whatsapp: cleanWa || '',
+        instructor_name: String(instructor_name || '').trim(),
+        current_month: String(current_month || 'May 2026').trim(),
+        bank_details: {
+          bankName: String(bank_details?.bankName || '').trim(),
+          branchName: String(bank_details?.branchName || '').trim(),
+          accountName: String(bank_details?.accountName || '').trim(),
+          accountNumber: String(bank_details?.accountNumber || '').trim(),
+          instructions: String(bank_details?.instructions || '').trim(),
+        },
+      });
+
+      if (prevLogoKey && !cleanLogo) {
+        deleteBrandingAssetFromR2(prevLogoKey).catch(() => {});
+      }
+      if (prevFavKey && !cleanFavicon) {
+        deleteBrandingAssetFromR2(prevFavKey).catch(() => {});
+      }
+
+      return res.json({ settings: savedSettings });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save site settings.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // Catch multer errors cleanly
+  app.use((err: Error, _req: Request, res: Response, next: NextFunction) => {
+    if (err && res.headersSent === false) {
+      return res.status(400).json({ error: err.message || 'Bad request.' });
+    }
+    return next(err);
+  });
+
+  // =========================================================================
+  // VITE DEV MIDDLEWARE / PRODUCTION STATIC SPA SERVING
+  // =========================================================================
+  const distPath = path.resolve(__dirname, 'dist');
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distPath);
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(distPath));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/')) return next();
+      return res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const PORT = Number(process.env.PORT) || 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Meridian Academy LMS listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start LMS server:', err);
+  process.exit(1);
+});
