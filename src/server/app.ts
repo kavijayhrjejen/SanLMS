@@ -225,6 +225,212 @@ function isMissingColumnError(err: { code?: string; message?: string } | null | 
   );
 }
 
+function extractMissingColumnName(err: { message?: string } | null | undefined): string | null {
+  const match = err?.message?.match(/'([a-zA-Z0-9_]+)' column|column "([a-zA-Z0-9_]+)"/i);
+  return match?.[1] || match?.[2] || null;
+}
+
+type AdminClient = ReturnType<typeof requireSupabaseAdmin>;
+
+async function insertSchemaAdaptive(
+  admin: AdminClient,
+  table: string,
+  initialPayload: Record<string, unknown>,
+  options?: {
+    requiredKeys?: string[];
+    aliases?: Record<string, string[]>;
+  }
+): Promise<{
+  data: Record<string, unknown> | null;
+  error: { code?: string; message?: string; details?: string; hint?: string } | null;
+}> {
+  const payload: Record<string, unknown> = { ...initialPayload };
+  const required = new Set(options?.requiredKeys || []);
+  const aliases = options?.aliases || {};
+  const triedAliases = new Map<string, number>();
+
+  let lastError: { code?: string; message?: string; details?: string; hint?: string } | null = null;
+
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const { data, error } = await admin
+      .schema('public')
+      .from(table)
+      .insert(payload)
+      .select('*')
+      .single();
+
+    if (!error && data) {
+      return { data: data as Record<string, unknown>, error: null };
+    }
+
+    lastError = error;
+    const missingCol = extractMissingColumnName(error);
+    if (!error || !isMissingColumnError(error) || !missingCol || !(missingCol in payload)) {
+      break;
+    }
+
+    const value = payload[missingCol];
+    delete payload[missingCol];
+
+    const candidates = aliases[missingCol] || [];
+    const nextIdx = triedAliases.get(missingCol) || 0;
+    if (nextIdx < candidates.length) {
+      const aliasCol = candidates[nextIdx];
+      triedAliases.set(missingCol, nextIdx + 1);
+      if (!(aliasCol in payload)) {
+        payload[aliasCol] = value;
+      }
+      continue;
+    }
+
+    if (required.has(missingCol)) {
+      break;
+    }
+  }
+
+  return { data: null, error: lastError };
+}
+
+async function updateSchemaAdaptive(
+  admin: AdminClient,
+  table: string,
+  id: string,
+  initialUpdates: Record<string, unknown>,
+  options?: {
+    aliases?: Record<string, string[]>;
+  }
+): Promise<{
+  data: Record<string, unknown> | null;
+  error: { code?: string; message?: string; details?: string; hint?: string } | null;
+}> {
+  const updates: Record<string, unknown> = { ...initialUpdates };
+  const aliases = options?.aliases || {};
+  const triedAliases = new Map<string, number>();
+
+  let lastError: { code?: string; message?: string; details?: string; hint?: string } | null = null;
+
+  for (let attempt = 0; attempt < 15; attempt++) {
+    if (Object.keys(updates).length === 0) {
+      const { data: existing, error: fetchErr } = await admin
+        .schema('public')
+        .from(table)
+        .select('*')
+        .eq('id', id)
+        .single();
+      return { data: (existing as Record<string, unknown>) || null, error: fetchErr };
+    }
+
+    const { data, error } = await admin
+      .schema('public')
+      .from(table)
+      .update(updates)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (!error && data) {
+      return { data: data as Record<string, unknown>, error: null };
+    }
+
+    lastError = error;
+    const missingCol = extractMissingColumnName(error);
+    if (!error || !isMissingColumnError(error) || !missingCol || !(missingCol in updates)) {
+      break;
+    }
+
+    const value = updates[missingCol];
+    delete updates[missingCol];
+
+    const candidates = aliases[missingCol] || [];
+    const nextIdx = triedAliases.get(missingCol) || 0;
+    if (nextIdx < candidates.length) {
+      const aliasCol = candidates[nextIdx];
+      triedAliases.set(missingCol, nextIdx + 1);
+      if (!(aliasCol in updates)) {
+        updates[aliasCol] = value;
+      }
+    }
+  }
+
+  return { data: null, error: lastError };
+}
+
+function normalizeLiveClassRow(row: Record<string, unknown>, batchName?: string) {
+  return {
+    ...row,
+    id: String(row.id || ''),
+    batch_id: String(row.batch_id || ''),
+    batch_name: batchName || (typeof row.batch_name === 'string' ? row.batch_name : 'Batch'),
+    title: String(row.title || ''),
+    topic: String(row.topic || ''),
+    platform: row.platform === 'YouTube Live' ? 'YouTube Live' : 'Zoom',
+    meeting_url: String(row.meeting_url || row.zoom_link || row.join_url || row.url || ''),
+    scheduled_at: String(row.scheduled_at || row.start_time || row.created_at || new Date().toISOString()),
+    duration_minutes: Number(row.duration_minutes) || 120,
+    instructor: String(row.instructor || ''),
+    session_type:
+      typeof row.session_type === 'string' &&
+      ['regular', 'extra', 'revision', 'paper_discussion'].includes(row.session_type)
+        ? row.session_type
+        : 'regular',
+    status:
+      typeof row.status === 'string' &&
+      ['scheduled', 'rescheduled', 'cancelled', 'completed'].includes(row.status)
+        ? row.status
+        : 'scheduled',
+    original_scheduled_at:
+      typeof row.original_scheduled_at === 'string' ? row.original_scheduled_at : null,
+    change_note: typeof row.change_note === 'string' ? row.change_note : null,
+    is_live_now: Boolean(row.is_live_now),
+  };
+}
+
+function normalizeLessonRow(row: Record<string, unknown>, batchName?: string) {
+  return {
+    ...row,
+    id: String(row.id || ''),
+    batch_id: String(row.batch_id || ''),
+    batch_name: batchName || (typeof row.batch_name === 'string' ? row.batch_name : 'Batch'),
+    month: String(row.month || ''),
+    lesson_number: String(row.lesson_number || 'L-01'),
+    title: String(row.title || ''),
+    description: String(row.description || ''),
+    duration_minutes: Number(row.duration_minutes) || 90,
+    youtube_video_id: extractYouTubeId(
+      String(row.youtube_video_id || row.video_id || row.youtube_id || row.video_url || '')
+    ),
+    tute_title: String(row.tute_title || ''),
+    drive_tute_url: String(row.drive_tute_url || row.tute_url || row.pdf_url || row.notes_url || ''),
+    tute_pages: Number(row.tute_pages) || 0,
+  };
+}
+
+function normalizePaymentRow(
+  row: Record<string, unknown>,
+  extras?: { batch_name?: string; student_name?: string; student_code?: string; student_phone?: string }
+) {
+  const slipKey = String(row.slip_key || row.slip_url || row.receipt_url || '');
+  return {
+    ...row,
+    id: String(row.id || ''),
+    user_id: String(row.user_id || ''),
+    batch_id: String(row.batch_id || ''),
+    month: String(row.month || ''),
+    amount: Number(row.amount) || 0,
+    reference_no: String(row.reference_no || 'BANK-TRANSFER'),
+    slip_key: slipKey,
+    slip_file_name: String(row.slip_file_name || (slipKey ? slipKey.split('/').pop() || 'Receipt' : '')),
+    status:
+      typeof row.status === 'string' && ['pending', 'approved', 'rejected'].includes(row.status)
+        ? row.status
+        : 'pending',
+    rejection_reason: typeof row.rejection_reason === 'string' ? row.rejection_reason : null,
+    reviewed_at: typeof row.reviewed_at === 'string' ? row.reviewed_at : null,
+    created_at: String(row.created_at || new Date().toISOString()),
+    ...(extras || {}),
+  };
+}
+
 function deriveUserStatus(row: Record<string, unknown>): 'active' | 'pending' | 'blocked' {
   if (typeof row.status === 'string' && ['active', 'pending', 'blocked'].includes(row.status)) {
     return row.status as 'active' | 'pending' | 'blocked';
@@ -982,22 +1188,27 @@ export function createApiApp(): express.Express {
       res.json({
         profile: req.authUser,
         enrolledBatches: batchesRes.data || [],
-        liveClasses: (liveRes.data || []).map((lc) => ({
-          ...lc,
-          batch_name: batchMap.get(lc.batch_id) || 'Enrolled Batch',
-        })),
+        liveClasses: (liveRes.data || []).map((lc) =>
+          normalizeLiveClassRow(
+            lc as Record<string, unknown>,
+            batchMap.get(lc.batch_id) || 'Enrolled Batch'
+          )
+        ),
         notices: (noticesRes.data || []).map((n) => ({
           ...n,
           batch_name: batchMap.get(n.batch_id) || 'Enrolled Batch',
         })),
-        lessons: (lessonsRes.data || []).map((l) => ({
-          ...l,
-          batch_name: batchMap.get(l.batch_id) || 'Enrolled Batch',
-        })),
-        payments: (paymentsRes.data || []).map((p) => ({
-          ...p,
-          batch_name: batchMap.get(p.batch_id) || 'Batch',
-        })),
+        lessons: (lessonsRes.data || []).map((l) =>
+          normalizeLessonRow(
+            l as Record<string, unknown>,
+            batchMap.get(l.batch_id) || 'Enrolled Batch'
+          )
+        ),
+        payments: (paymentsRes.data || []).map((p) =>
+          normalizePaymentRow(p as Record<string, unknown>, {
+            batch_name: batchMap.get(p.batch_id) || 'Batch',
+          })
+        ),
       });
     } catch (err) {
       console.error('Student dashboard fetch error:', err);
@@ -1040,7 +1251,7 @@ export function createApiApp(): express.Express {
         .single();
 
       return res.json({
-        lesson: { ...lesson, batch_name: batch?.name || 'Batch' },
+        lesson: normalizeLessonRow(lesson as Record<string, unknown>, batch?.name || 'Batch'),
         batch,
       });
     } catch (err) {
@@ -1098,9 +1309,10 @@ export function createApiApp(): express.Express {
           contentType: req.file.mimetype,
         });
 
-        const { data: paymentRow, error: insertErr } = await admin
-          .from('payments')
-          .insert({
+        const { data: paymentRow, error: insertErr } = await insertSchemaAdaptive(
+          admin,
+          'payments',
+          {
             user_id: userId,
             batch_id: batch.id,
             month,
@@ -1109,20 +1321,25 @@ export function createApiApp(): express.Express {
             slip_key: uploaded.key,
             slip_file_name: uploaded.fileName,
             status: 'pending',
-          })
-          .select('*')
-          .single();
+          },
+          {
+            requiredKeys: ['user_id', 'batch_id', 'month'],
+            aliases: {
+              slip_key: ['slip_url', 'receipt_url'],
+            },
+          }
+        );
 
-        if (insertErr) {
+        if (insertErr || !paymentRow) {
           await deleteSlipFromR2(uploaded.key).catch(() => {});
-          throw insertErr;
+          throw insertErr || new Error('Unable to record payment submission.');
         }
 
         return res.status(201).json({
-          payment: { ...paymentRow, batch_name: batch.name },
+          payment: normalizePaymentRow(paymentRow, { batch_name: batch.name }),
         });
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Failed to upload bank slip.';
+        const message = extractErrorMessage(err, 'Failed to upload bank slip');
         console.error('Slip upload error:', err);
         return res.status(400).json({ error: message });
       }
@@ -1134,8 +1351,9 @@ export function createApiApp(): express.Express {
     try {
       const admin = requireSupabaseAdmin();
       const { data: payment, error } = await admin
+        .schema('public')
         .from('payments')
-        .select('id, user_id, slip_key')
+        .select('*')
         .eq('id', req.params.id)
         .single();
 
@@ -1143,14 +1361,15 @@ export function createApiApp(): express.Express {
         return res.status(404).json({ error: 'Payment record not found.' });
       }
 
-      if (req.authUser!.role !== 'admin' && payment.user_id !== req.authUser!.id) {
+      const normalized = normalizePaymentRow(payment as Record<string, unknown>);
+      if (req.authUser!.role !== 'admin' && normalized.user_id !== req.authUser!.id) {
         return res.status(403).json({ error: 'Unauthorized slip access.' });
       }
 
-      const url = await getSlipSignedUrl(payment.slip_key, 300);
+      const url = await getSlipSignedUrl(normalized.slip_key, 300);
       return res.json({ url });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unable to load payment receipt.';
+      const message = extractErrorMessage(err, 'Unable to load payment receipt');
       return res.status(400).json({ error: message });
     }
   });
@@ -1224,18 +1443,22 @@ export function createApiApp(): express.Express {
           ...b,
           enrolled_count: batchEnrollCounts.get(b.id) || 0,
         })),
-        liveClasses: (liveRes.data || []).map((lc) => ({
-          ...lc,
-          batch_name: batchMap.get(lc.batch_id) || 'Batch',
-        })),
+        liveClasses: (liveRes.data || []).map((lc) =>
+          normalizeLiveClassRow(
+            lc as Record<string, unknown>,
+            batchMap.get(lc.batch_id) || 'Batch'
+          )
+        ),
         notices: (noticesRes.data || []).map((n) => ({
           ...n,
           batch_name: batchMap.get(n.batch_id) || 'Batch',
         })),
-        lessons: (lessonsRes.data || []).map((l) => ({
-          ...l,
-          batch_name: batchMap.get(l.batch_id) || 'Batch',
-        })),
+        lessons: (lessonsRes.data || []).map((l) =>
+          normalizeLessonRow(
+            l as Record<string, unknown>,
+            batchMap.get(l.batch_id) || 'Batch'
+          )
+        ),
         students: normalizedUsers.map((u) => ({
           ...u,
           enrolled_batch_ids: studentBatchesMap.get(u.id) || [],
@@ -1243,13 +1466,12 @@ export function createApiApp(): express.Express {
         })),
         payments: (paymentsRes.data || []).map((p) => {
           const u = userMap.get(p.user_id);
-          return {
-            ...p,
+          return normalizePaymentRow(p as Record<string, unknown>, {
             batch_name: batchMap.get(p.batch_id) || 'Batch',
             student_name: u?.full_name || 'Student',
             student_code: u?.student_code || p.user_id.slice(0, 8),
             student_phone: u?.phone || '',
-          };
+          });
         }),
       });
     } catch (err) {
@@ -1437,9 +1659,10 @@ export function createApiApp(): express.Express {
       const validTypes = ['regular', 'extra', 'revision', 'paper_discussion'];
       const cleanType = validTypes.includes(session_type) ? session_type : 'regular';
 
-      const { data, error } = await admin
-        .from('live_classes')
-        .insert({
+      const { data, error } = await insertSchemaAdaptive(
+        admin,
+        'live_classes',
+        {
           batch_id,
           title: String(title).trim(),
           topic: String(topic || '').trim(),
@@ -1451,12 +1674,18 @@ export function createApiApp(): express.Express {
           session_type: cleanType,
           status: 'scheduled',
           is_live_now: Boolean(is_live_now),
-        })
-        .select('*')
-        .single();
+        },
+        {
+          requiredKeys: ['batch_id', 'title'],
+          aliases: {
+            meeting_url: ['zoom_link', 'join_url', 'url'],
+            scheduled_at: ['start_time', 'date_time'],
+          },
+        }
+      );
 
-      if (error) throw error;
-      return res.status(201).json({ liveClass: data });
+      if (error || !data) throw error || new Error('Unable to schedule live class.');
+      return res.status(201).json({ liveClass: normalizeLiveClassRow(data) });
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to schedule live class');
       return res.status(400).json({ error: msg });
@@ -1478,6 +1707,9 @@ export function createApiApp(): express.Express {
         if (!safeUrl) return res.status(400).json({ error: 'Invalid meeting URL.' });
         updates.meeting_url = safeUrl;
       }
+      if (typeof req.body?.scheduled_at === 'string' && req.body.scheduled_at.trim()) {
+        updates.scheduled_at = req.body.scheduled_at;
+      }
       if (typeof req.body?.duration_minutes === 'number') {
         updates.duration_minutes = Math.max(15, req.body.duration_minutes);
       }
@@ -1497,15 +1729,15 @@ export function createApiApp(): express.Express {
         updates.status = req.body.status;
       }
 
-      const { data, error } = await admin
-        .from('live_classes')
-        .update(updates)
-        .eq('id', req.params.id)
-        .select('*')
-        .single();
+      const { data, error } = await updateSchemaAdaptive(admin, 'live_classes', req.params.id, updates, {
+        aliases: {
+          meeting_url: ['zoom_link', 'join_url', 'url'],
+          scheduled_at: ['start_time', 'date_time'],
+        },
+      });
 
-      if (error) throw error;
-      return res.json({ liveClass: data });
+      if (error || !data) throw error || new Error('Unable to update live class.');
+      return res.json({ liveClass: normalizeLiveClassRow(data) });
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to update live class');
       return res.status(400).json({ error: msg });
@@ -1522,8 +1754,9 @@ export function createApiApp(): express.Express {
       }
 
       const { data: existing, error: fetchErr } = await admin
+        .schema('public')
         .from('live_classes')
-        .select('id, scheduled_at, original_scheduled_at')
+        .select('*')
         .eq('id', req.params.id)
         .single();
 
@@ -1531,20 +1764,26 @@ export function createApiApp(): express.Express {
         return res.status(404).json({ error: 'Live class not found.' });
       }
 
-      const { data, error } = await admin
-        .from('live_classes')
-        .update({
-          original_scheduled_at: existing.original_scheduled_at || existing.scheduled_at,
+      const existingNorm = normalizeLiveClassRow(existing as Record<string, unknown>);
+      const { data, error } = await updateSchemaAdaptive(
+        admin,
+        'live_classes',
+        req.params.id,
+        {
+          original_scheduled_at: existingNorm.original_scheduled_at || existingNorm.scheduled_at,
           scheduled_at: new_scheduled_at,
           status: 'rescheduled',
           change_note: typeof change_note === 'string' ? change_note.trim() || null : null,
-        })
-        .eq('id', req.params.id)
-        .select('*')
-        .single();
+        },
+        {
+          aliases: {
+            scheduled_at: ['start_time', 'date_time'],
+          },
+        }
+      );
 
-      if (error) throw error;
-      return res.json({ liveClass: data });
+      if (error || !data) throw error || new Error('Unable to reschedule class.');
+      return res.json({ liveClass: normalizeLiveClassRow(data) });
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to reschedule class');
       return res.status(400).json({ error: msg });
@@ -1558,19 +1797,14 @@ export function createApiApp(): express.Express {
       const changeNote =
         typeof req.body?.change_note === 'string' ? req.body.change_note.trim() : '';
 
-      const { data, error } = await admin
-        .from('live_classes')
-        .update({
-          status: 'cancelled',
-          is_live_now: false,
-          change_note: changeNote || 'Session cancelled by instructor.',
-        })
-        .eq('id', req.params.id)
-        .select('*')
-        .single();
+      const { data, error } = await updateSchemaAdaptive(admin, 'live_classes', req.params.id, {
+        status: 'cancelled',
+        is_live_now: false,
+        change_note: changeNote || 'Session cancelled by instructor.',
+      });
 
-      if (error) throw error;
-      return res.json({ liveClass: data });
+      if (error || !data) throw error || new Error('Unable to cancel class.');
+      return res.json({ liveClass: normalizeLiveClassRow(data) });
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to cancel class');
       return res.status(400).json({ error: msg });
@@ -1678,9 +1912,10 @@ export function createApiApp(): express.Express {
         });
       }
 
-      const { data, error } = await admin
-        .from('lessons')
-        .insert({
+      const { data, error } = await insertSchemaAdaptive(
+        admin,
+        'lessons',
+        {
           batch_id,
           month: String(month).trim(),
           lesson_number: String(lesson_number || 'L-01').trim(),
@@ -1691,12 +1926,18 @@ export function createApiApp(): express.Express {
           tute_title: String(tute_title || '').trim(),
           drive_tute_url: cleanDriveUrl || '',
           tute_pages: Math.max(0, Number(tute_pages) || 0),
-        })
-        .select('*')
-        .single();
+        },
+        {
+          requiredKeys: ['batch_id', 'title'],
+          aliases: {
+            youtube_video_id: ['video_id', 'youtube_id', 'video_url'],
+            drive_tute_url: ['tute_url', 'pdf_url', 'notes_url'],
+          },
+        }
+      );
 
-      if (error) throw error;
-      return res.status(201).json({ lesson: data });
+      if (error || !data) throw error || new Error('Unable to publish lesson.');
+      return res.status(201).json({ lesson: normalizeLessonRow(data) });
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to publish lesson');
       return res.status(400).json({ error: msg });
@@ -1728,15 +1969,15 @@ export function createApiApp(): express.Express {
       }
       if (typeof req.body?.tute_pages === 'number') updates.tute_pages = Math.max(0, req.body.tute_pages);
 
-      const { data, error } = await admin
-        .from('lessons')
-        .update(updates)
-        .eq('id', req.params.id)
-        .select('*')
-        .single();
+      const { data, error } = await updateSchemaAdaptive(admin, 'lessons', req.params.id, updates, {
+        aliases: {
+          youtube_video_id: ['video_id', 'youtube_id', 'video_url'],
+          drive_tute_url: ['tute_url', 'pdf_url', 'notes_url'],
+        },
+      });
 
-      if (error) throw error;
-      return res.json({ lesson: data });
+      if (error || !data) throw error || new Error('Unable to update lesson.');
+      return res.json({ lesson: normalizeLessonRow(data) });
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to update lesson');
       return res.status(400).json({ error: msg });
@@ -2074,19 +2315,14 @@ export function createApiApp(): express.Express {
   app.post('/api/admin/payments/:id/approve', requireAdmin, async (req, res) => {
     try {
       const admin = requireSupabaseAdmin();
-      const { data, error } = await admin
-        .from('payments')
-        .update({
-          status: 'approved',
-          rejection_reason: null,
-          reviewed_at: new Date().toISOString(),
-        })
-        .eq('id', req.params.id)
-        .select('*')
-        .single();
+      const { data, error } = await updateSchemaAdaptive(admin, 'payments', req.params.id, {
+        status: 'approved',
+        rejection_reason: null,
+        reviewed_at: new Date().toISOString(),
+      });
 
-      if (error) throw error;
-      return res.json({ payment: data });
+      if (error || !data) throw error || new Error('Unable to approve payment.');
+      return res.json({ payment: normalizePaymentRow(data) });
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to approve payment');
       return res.status(400).json({ error: msg });
@@ -2101,19 +2337,14 @@ export function createApiApp(): express.Express {
           ? req.body.reason.trim()
           : 'Transfer slip could not be verified.';
 
-      const { data, error } = await admin
-        .from('payments')
-        .update({
-          status: 'rejected',
-          rejection_reason: reason,
-          reviewed_at: new Date().toISOString(),
-        })
-        .eq('id', req.params.id)
-        .select('*')
-        .single();
+      const { data, error } = await updateSchemaAdaptive(admin, 'payments', req.params.id, {
+        status: 'rejected',
+        rejection_reason: reason,
+        reviewed_at: new Date().toISOString(),
+      });
 
-      if (error) throw error;
-      return res.json({ payment: data });
+      if (error || !data) throw error || new Error('Unable to reject payment.');
+      return res.json({ payment: normalizePaymentRow(data) });
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to reject payment');
       return res.status(400).json({ error: msg });
@@ -2124,21 +2355,26 @@ export function createApiApp(): express.Express {
     try {
       const admin = requireSupabaseAdmin();
       const { data: payment, error: fetchErr } = await admin
+        .schema('public')
         .from('payments')
-        .select('id, slip_key')
+        .select('*')
         .eq('id', req.params.id)
         .single();
 
       if (fetchErr || !payment) {
         return res.status(404).json({ error: 'Payment not found.' });
       }
-      if (payment.slip_key) {
-        await deleteSlipFromR2(payment.slip_key);
+      const normalized = normalizePaymentRow(payment as Record<string, unknown>);
+      if (normalized.slip_key) {
+        await deleteSlipFromR2(normalized.slip_key);
       }
-      await admin
-        .from('payments')
-        .update({ slip_key: '', slip_file_name: 'Slip deleted' })
-        .eq('id', payment.id);
+      await updateSchemaAdaptive(
+        admin,
+        'payments',
+        normalized.id,
+        { slip_key: '', slip_file_name: 'Slip deleted' },
+        { aliases: { slip_key: ['slip_url', 'receipt_url'] } }
+      );
 
       return res.json({ ok: true });
     } catch (err) {

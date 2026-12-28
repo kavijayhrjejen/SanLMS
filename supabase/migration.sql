@@ -102,6 +102,14 @@ CREATE TABLE IF NOT EXISTS public.lessons (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Upgrade existing lessons columns safely
+ALTER TABLE public.lessons ADD COLUMN IF NOT EXISTS lesson_number TEXT NOT NULL DEFAULT 'L-01';
+ALTER TABLE public.lessons ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '';
+ALTER TABLE public.lessons ADD COLUMN IF NOT EXISTS duration_minutes INTEGER NOT NULL DEFAULT 90;
+ALTER TABLE public.lessons ADD COLUMN IF NOT EXISTS tute_title TEXT DEFAULT '';
+ALTER TABLE public.lessons ADD COLUMN IF NOT EXISTS drive_tute_url TEXT DEFAULT '';
+ALTER TABLE public.lessons ADD COLUMN IF NOT EXISTS tute_pages INTEGER DEFAULT 0;
+
 -- 6. Live Classes (Flexible Regular, Extra, Revision, Paper Discussion + Reschedule/Cancel)
 CREATE TABLE IF NOT EXISTS public.live_classes (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -124,6 +132,9 @@ CREATE TABLE IF NOT EXISTS public.live_classes (
 );
 
 -- Upgrade existing live_classes columns safely
+ALTER TABLE public.live_classes ADD COLUMN IF NOT EXISTS topic TEXT DEFAULT '';
+ALTER TABLE public.live_classes ADD COLUMN IF NOT EXISTS platform VARCHAR(30) NOT NULL DEFAULT 'Zoom';
+ALTER TABLE public.live_classes ADD COLUMN IF NOT EXISTS instructor TEXT DEFAULT '';
 ALTER TABLE public.live_classes ADD COLUMN IF NOT EXISTS session_type VARCHAR(30) NOT NULL DEFAULT 'regular';
 ALTER TABLE public.live_classes ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'scheduled';
 ALTER TABLE public.live_classes ADD COLUMN IF NOT EXISTS original_scheduled_at TIMESTAMPTZ;
@@ -156,6 +167,12 @@ CREATE TABLE IF NOT EXISTS public.payments (
   reviewed_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Upgrade existing payments columns safely
+ALTER TABLE public.payments ADD COLUMN IF NOT EXISTS reference_no TEXT DEFAULT '';
+ALTER TABLE public.payments ADD COLUMN IF NOT EXISTS slip_file_name TEXT DEFAULT '';
+ALTER TABLE public.payments ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+ALTER TABLE public.payments ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
 
 -- Helpful Indexes
 CREATE INDEX IF NOT EXISTS idx_enrollments_user ON public.enrollments(user_id);

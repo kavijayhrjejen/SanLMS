@@ -16,9 +16,17 @@ function readR2Config() {
   const accessKeyId = cleanEnvValue(process.env.R2_ACCESS_KEY_ID);
   const secretAccessKey = cleanEnvValue(process.env.R2_SECRET_ACCESS_KEY);
   const bucketName = cleanEnvValue(process.env.R2_BUCKET_NAME);
-  const endpoint =
+  let endpoint =
     cleanEnvValue(process.env.R2_ENDPOINT) ||
     (accountId ? `https://${accountId}.r2.cloudflarestorage.com` : '');
+
+  // Strip trailing slashes and accidental /<bucketName> suffix copied from Cloudflare R2 S3 URL
+  if (endpoint) {
+    endpoint = endpoint.replace(/\/+$/, '');
+    if (bucketName && endpoint.toLowerCase().endsWith(`/${bucketName.toLowerCase()}`)) {
+      endpoint = endpoint.slice(0, -(bucketName.length + 1)).replace(/\/+$/, '');
+    }
+  }
 
   return { accountId, accessKeyId, secretAccessKey, bucketName, endpoint };
 }
@@ -43,6 +51,9 @@ function getR2Client(): { client: S3Client; bucketName: string } | null {
   cachedR2Client = new S3Client({
     region: 'auto',
     endpoint,
+    forcePathStyle: true,
+    requestChecksumCalculation: 'WHEN_REQUIRED',
+    responseChecksumValidation: 'WHEN_REQUIRED',
     credentials: {
       accessKeyId,
       secretAccessKey,
@@ -50,6 +61,23 @@ function getR2Client(): { client: S3Client; bucketName: string } | null {
   });
   cachedR2Signature = signature;
   return { client: cachedR2Client, bucketName };
+}
+
+function formatR2Error(err: unknown, action: string): Error {
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+  const code =
+    err && typeof err === 'object' && 'Code' in err
+      ? String((err as { Code?: unknown }).Code || '')
+      : err && typeof err === 'object' && 'name' in err
+        ? String((err as { name?: unknown }).name || '')
+        : '';
+
+  if (/access\s*denied|forbidden|signaturedoesnotmatch/i.test(`${code} ${rawMessage}`)) {
+    return new Error(
+      `Storage Access Denied while ${action}. Check that your R2 API token has Object Read & Write permissions for the configured bucket and that R2_ENDPOINT is https://<ACCOUNT_ID>.r2.cloudflarestorage.com (without the bucket name at the end).`
+    );
+  }
+  return new Error(rawMessage || `Storage error while ${action}.`);
 }
 
 export const isR2Configured = checkR2Configured();
@@ -75,14 +103,18 @@ export async function uploadSlipToR2(params: {
   const safeName = sanitizeFileName(params.originalName);
   const key = `slips/${Date.now()}-${safeName}`;
 
-  await r2.client.send(
-    new PutObjectCommand({
-      Bucket: r2.bucketName,
-      Key: key,
-      Body: params.buffer,
-      ContentType: params.contentType,
-    })
-  );
+  try {
+    await r2.client.send(
+      new PutObjectCommand({
+        Bucket: r2.bucketName,
+        Key: key,
+        Body: params.buffer,
+        ContentType: params.contentType,
+      })
+    );
+  } catch (err) {
+    throw formatR2Error(err, 'uploading payment slip');
+  }
 
   return { key, fileName: safeName };
 }
@@ -137,14 +169,18 @@ export async function uploadBrandingAssetToR2(params: {
   const safeName = sanitizeFileName(params.originalName);
   const key = `branding/${params.kind}-${Date.now()}-${safeName}`;
 
-  await r2.client.send(
-    new PutObjectCommand({
-      Bucket: r2.bucketName,
-      Key: key,
-      Body: params.buffer,
-      ContentType: params.contentType,
-    })
-  );
+  try {
+    await r2.client.send(
+      new PutObjectCommand({
+        Bucket: r2.bucketName,
+        Key: key,
+        Body: params.buffer,
+        ContentType: params.contentType,
+      })
+    );
+  } catch (err) {
+    throw formatR2Error(err, `uploading ${params.kind}`);
+  }
 
   return { key, fileName: safeName };
 }
