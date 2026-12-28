@@ -16,16 +16,28 @@ function readR2Config() {
   const accessKeyId = cleanEnvValue(process.env.R2_ACCESS_KEY_ID);
   const secretAccessKey = cleanEnvValue(process.env.R2_SECRET_ACCESS_KEY);
   const bucketName = cleanEnvValue(process.env.R2_BUCKET_NAME);
-  let endpoint =
-    cleanEnvValue(process.env.R2_ENDPOINT) ||
-    (accountId ? `https://${accountId}.r2.cloudflarestorage.com` : '');
+  let endpoint = cleanEnvValue(process.env.R2_ENDPOINT);
 
-  // Strip trailing slashes and accidental /<bucketName> suffix copied from Cloudflare R2 S3 URL
+  if (endpoint && !/^https?:\/\//i.test(endpoint)) {
+    endpoint = `https://${endpoint}`;
+  }
+
+  // Always normalize to origin-only and auto-correct public .r2.dev URLs to S3 API endpoint
   if (endpoint) {
-    endpoint = endpoint.replace(/\/+$/, '');
-    if (bucketName && endpoint.toLowerCase().endsWith(`/${bucketName.toLowerCase()}`)) {
-      endpoint = endpoint.slice(0, -(bucketName.length + 1)).replace(/\/+$/, '');
+    try {
+      const parsed = new URL(endpoint);
+      if (parsed.hostname.endsWith('.r2.cloudflarestorage.com')) {
+        endpoint = parsed.origin;
+      } else if (accountId) {
+        endpoint = `https://${accountId}.r2.cloudflarestorage.com`;
+      } else {
+        endpoint = parsed.origin;
+      }
+    } catch {
+      endpoint = accountId ? `https://${accountId}.r2.cloudflarestorage.com` : '';
     }
+  } else if (accountId) {
+    endpoint = `https://${accountId}.r2.cloudflarestorage.com`;
   }
 
   return { accountId, accessKeyId, secretAccessKey, bucketName, endpoint };
@@ -39,13 +51,13 @@ export function checkR2Configured(): boolean {
   return Boolean(accessKeyId && secretAccessKey && bucketName && endpoint);
 }
 
-function getR2Client(): { client: S3Client; bucketName: string } | null {
+function getR2Client(): { client: S3Client; bucketName: string; endpoint: string } | null {
   const { accessKeyId, secretAccessKey, bucketName, endpoint } = readR2Config();
   if (!accessKeyId || !secretAccessKey || !bucketName || !endpoint) return null;
 
   const signature = `${endpoint}|${bucketName}|${accessKeyId}`;
   if (cachedR2Client && cachedR2Signature === signature) {
-    return { client: cachedR2Client, bucketName };
+    return { client: cachedR2Client, bucketName, endpoint };
   }
 
   cachedR2Client = new S3Client({
@@ -60,10 +72,11 @@ function getR2Client(): { client: S3Client; bucketName: string } | null {
     },
   });
   cachedR2Signature = signature;
-  return { client: cachedR2Client, bucketName };
+  return { client: cachedR2Client, bucketName, endpoint };
 }
 
 function formatR2Error(err: unknown, action: string): Error {
+  const { bucketName, endpoint, accessKeyId, secretAccessKey } = readR2Config();
   const rawMessage = err instanceof Error ? err.message : String(err || '');
   const code =
     err && typeof err === 'object' && 'Code' in err
@@ -72,9 +85,23 @@ function formatR2Error(err: unknown, action: string): Error {
         ? String((err as { name?: unknown }).name || '')
         : '';
 
+  console.error('[R2_ERROR]', {
+    action,
+    code,
+    rawMessage,
+    bucketName,
+    endpoint,
+    accessKeyLen: accessKeyId.length,
+    secretKeyLen: secretAccessKey.length,
+  });
+
   if (/access\s*denied|forbidden|signaturedoesnotmatch/i.test(`${code} ${rawMessage}`)) {
+    const keyHint =
+      accessKeyId.length !== 32 || secretAccessKey.length !== 64
+        ? ` (Key lengths look unusual: Access Key is ${accessKeyId.length} chars [expected 32], Secret Key is ${secretAccessKey.length} chars [expected 64] — make sure you used R2 S3 Access Key ID & Secret Access Key, not the API Token.)`
+        : '';
     return new Error(
-      `Storage Access Denied while ${action}. Check that your R2 API token has Object Read & Write permissions for the configured bucket and that R2_ENDPOINT is https://<ACCOUNT_ID>.r2.cloudflarestorage.com (without the bucket name at the end).`
+      `R2 Access Denied (${code || 'AccessDenied'}) for bucket "${bucketName}" at ${endpoint}. Ensure your R2 API Token has "Object Read & Write" permission for bucket "${bucketName}" and matches this account.${keyHint}`
     );
   }
   return new Error(rawMessage || `Storage error while ${action}.`);
