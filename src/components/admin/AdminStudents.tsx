@@ -1,13 +1,20 @@
 import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Banknote,
   CheckCircle2,
   Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
+  KeyRound,
   Layers,
   Package,
+  Plus,
   Search,
   ShieldBan,
+  Trash2,
   Upload,
   UserPlus,
   X,
@@ -15,9 +22,11 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useAdminData } from '../../context/AdminDataContext';
 import { apiFetch } from '../../lib/api';
+import { formatLKR, formatShortDate, sanitizeExternalUrl } from '../../lib/urlSafety';
 import {
   MonthlyCardStatus,
   TuteDispatchStatus,
+  TutePack,
   UserProfile,
 } from '../../types/lms';
 import {
@@ -173,8 +182,31 @@ export function AdminStudents() {
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
 
   const [tuteModalStudent, setTuteModalStudent] = useState<UserProfile | null>(null);
-  const [tuteStatus, setTuteStatus] = useState<TuteDispatchStatus>('not_dispatched');
-  const [tuteTrackingUrl, setTuteTrackingUrl] = useState('');
+  const [tutePacksDraft, setTutePacksDraft] = useState<TutePack[]>([]);
+  const [newPackForm, setNewPackForm] = useState({
+    title: '',
+    month: '',
+    batch_name: '',
+    status: 'dispatched' as TuteDispatchStatus,
+    tracking_url: '',
+  });
+
+  // Reset Password Modal
+  const [resetModalStudent, setResetModalStudent] = useState<UserProfile | null>(null);
+  const [newPassword, setNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+
+  // Delete Student Confirmation Modal
+  const [deleteModalStudent, setDeleteModalStudent] = useState<UserProfile | null>(null);
+
+  // Manual / WhatsApp Mark Paid Modal
+  const [manualPayStudent, setManualPayStudent] = useState<UserProfile | null>(null);
+  const [manualPayForm, setManualPayForm] = useState({
+    batch_id: '',
+    month: '',
+    amount: '',
+    reference_no: '',
+  });
 
   // Add Student Modal (Manual Entry + CSV Upload)
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -432,27 +464,171 @@ export function AdminStudents() {
 
   const openTuteModal = (student: UserProfile) => {
     setTuteModalStudent(student);
-    setTuteStatus(student.tute_dispatch_status || 'not_dispatched');
-    setTuteTrackingUrl(student.tute_tracking_url || '');
+    setTutePacksDraft([...(student.tute_packs || [])]);
+    setNewPackForm({
+      title: '',
+      month: siteSettings.current_month || '',
+      batch_name:
+        (student.enrolled_batch_ids || []).length === 1
+          ? getBatchName(student.enrolled_batch_ids![0])
+          : '',
+      status: 'dispatched',
+      tracking_url: '',
+    });
   };
 
-  const handleSaveTuteDispatch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!tuteModalStudent) return;
+  const persistTutePacks = async (student: UserProfile, updatedPacks: TutePack[], successMsg: string) => {
     setSaving(true);
     try {
-      await apiFetch(`/api/admin/students/${encodeURIComponent(tuteModalStudent.id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          tute_dispatch_status: tuteStatus,
-          tute_tracking_url: tuteTrackingUrl.trim() || null,
-        }),
-      });
-      pushToast(`Updated tute dispatch status for ${tuteModalStudent.full_name}`, 'success');
-      setTuteModalStudent(null);
+      const res = await apiFetch<{ student: UserProfile }>(
+        `/api/admin/students/${encodeURIComponent(student.id)}/tute-packs`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ tute_packs: updatedPacks }),
+        }
+      );
+      setTutePacksDraft(res.student.tute_packs || updatedPacks);
+      pushToast(successMsg, 'success');
       await refresh();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Failed to update tute status', 'warning');
+      pushToast(err instanceof Error ? err.message : 'Failed to update tute packs', 'warning');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAddTutePack = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tuteModalStudent || !newPackForm.title.trim()) return;
+    const newPack: TutePack = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      title: newPackForm.title.trim(),
+      month: newPackForm.month.trim(),
+      batch_name: newPackForm.batch_name.trim(),
+      status: newPackForm.status,
+      tracking_url: newPackForm.tracking_url.trim(),
+      dispatched_at: newPackForm.status === 'dispatched' ? new Date().toISOString() : null,
+    };
+    const nextPacks = [newPack, ...tutePacksDraft];
+    await persistTutePacks(
+      tuteModalStudent,
+      nextPacks,
+      `Added tute pack for ${tuteModalStudent.full_name}`
+    );
+    setNewPackForm((prev) => ({
+      ...prev,
+      title: '',
+      tracking_url: '',
+    }));
+  };
+
+  const handleToggleTutePackStatus = async (packId: string) => {
+    if (!tuteModalStudent) return;
+    const nextPacks = tutePacksDraft.map((p) => {
+      if (p.id !== packId) return p;
+      const nextStatus: TuteDispatchStatus =
+        p.status === 'dispatched' ? 'not_dispatched' : 'dispatched';
+      return {
+        ...p,
+        status: nextStatus,
+        dispatched_at: nextStatus === 'dispatched' ? new Date().toISOString() : null,
+      };
+    });
+    await persistTutePacks(tuteModalStudent, nextPacks, 'Updated tute pack status');
+  };
+
+  const handleDeleteTutePack = async (packId: string) => {
+    if (!tuteModalStudent) return;
+    const nextPacks = tutePacksDraft.filter((p) => p.id !== packId);
+    await persistTutePacks(tuteModalStudent, nextPacks, 'Removed tute pack');
+  };
+
+  const openResetPasswordModal = (student: UserProfile) => {
+    setResetModalStudent(student);
+    setNewPassword('');
+    setShowNewPassword(false);
+  };
+
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetModalStudent) return;
+    setSaving(true);
+    try {
+      await apiFetch(
+        `/api/admin/students/${encodeURIComponent(resetModalStudent.id)}/reset-password`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ password: newPassword }),
+        }
+      );
+      pushToast(`Password updated for ${resetModalStudent.full_name}`, 'success');
+      setResetModalStudent(null);
+      setNewPassword('');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to reset password', 'warning');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmDeleteStudent = async () => {
+    if (!deleteModalStudent) return;
+    setSaving(true);
+    try {
+      await apiFetch(`/api/admin/students/${encodeURIComponent(deleteModalStudent.id)}`, {
+        method: 'DELETE',
+      });
+      pushToast(`Deleted student ${deleteModalStudent.full_name}`, 'default');
+      setDeleteModalStudent(null);
+      await refresh();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to delete student', 'warning');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openManualPayModal = (student: UserProfile) => {
+    const enrolled = student.enrolled_batch_ids || [];
+    const statusMap = student.monthly_card_status || {};
+    const firstUnpaidBatchId =
+      enrolled.find((bid) => (statusMap[bid] || 'unpaid') !== 'paid') ||
+      enrolled[0] ||
+      batches[0]?.id ||
+      '';
+    const selectedBatch = batches.find((b) => b.id === firstUnpaidBatchId);
+    setManualPayStudent(student);
+    setManualPayForm({
+      batch_id: firstUnpaidBatchId,
+      month: siteSettings.current_month || '',
+      amount: selectedBatch ? String(selectedBatch.monthly_fee) : '',
+      reference_no: '',
+    });
+  };
+
+  const handleRecordManualPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualPayStudent) return;
+    setSaving(true);
+    try {
+      await apiFetch('/api/admin/payments/manual', {
+        method: 'POST',
+        body: JSON.stringify({
+          user_id: manualPayStudent.id,
+          batch_id: manualPayForm.batch_id,
+          month: manualPayForm.month,
+          amount: manualPayForm.amount === '' ? undefined : Number(manualPayForm.amount),
+          reference_no: manualPayForm.reference_no,
+        }),
+      });
+      pushToast(
+        `Marked ${manualPayStudent.full_name} as PAID for ${manualPayForm.month}`,
+        'success'
+      );
+      setManualPayStudent(null);
+      await refresh();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to record manual payment', 'warning');
     } finally {
       setSaving(false);
     }
@@ -550,7 +726,7 @@ export function AdminStudents() {
                   <th className="py-3 px-5 font-semibold">Student</th>
                   <th className="py-3 px-4 font-semibold">Assigned Batches</th>
                   <th className="py-3 px-4 font-semibold">{siteSettings.current_month} Card</th>
-                  <th className="py-3 px-4 font-semibold">Tute Pack</th>
+                  <th className="py-3 px-4 font-semibold">Tute Packs</th>
                   <th className="py-3 px-4 font-semibold">Account</th>
                   <th className="py-3 px-5 font-semibold text-right">Actions</th>
                 </tr>
@@ -559,6 +735,8 @@ export function AdminStudents() {
                 {filteredStudents.map((student) => {
                   const enrolled = student.enrolled_batch_ids || [];
                   const overallCard = getPrimaryPaymentStatus(student);
+                  const packs = student.tute_packs || [];
+                  const dispatchedCount = packs.filter((p) => p.status === 'dispatched').length;
                   return (
                     <tr key={student.id} className="hover:bg-[#F7F7F6]/60">
                       <td className="py-3.5 px-5">
@@ -593,10 +771,19 @@ export function AdminStudents() {
                         <button
                           type="button"
                           onClick={() => openTuteModal(student)}
-                          className="cursor-pointer hover:opacity-80 transition-opacity"
-                          title="Update tute dispatch status"
+                          className="inline-flex items-center gap-1.5 cursor-pointer hover:opacity-80 transition-opacity"
+                          title="Manage student tute packs"
                         >
-                          <TuteDispatchTag status={student.tute_dispatch_status || 'not_dispatched'} />
+                          {packs.length === 0 ? (
+                            <span className="text-[11px] font-mono text-neutral-400">0 Packs</span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold font-mono tabular-nums px-2 py-0.5 border border-[#E4E4E7] bg-[#F7F7F6] text-[#0A0A0A] rounded-sm">
+                              <Package className="w-3 h-3 text-[#D81B60]" />
+                              <span>
+                                {dispatchedCount}/{packs.length} Sent
+                              </span>
+                            </span>
+                          )}
                         </button>
                       </td>
 
@@ -606,6 +793,16 @@ export function AdminStudents() {
 
                       <td className="py-3.5 px-5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openManualPayModal(student)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-[#F4C400] text-[#0A0A0A] hover:bg-[#e5b800] rounded-sm transition-colors cursor-pointer"
+                            title="Record manual or WhatsApp payment"
+                          >
+                            <Banknote className="w-3.5 h-3.5" />
+                            <span>Mark Paid</span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => openAssignModal(student)}
@@ -619,10 +816,20 @@ export function AdminStudents() {
                             type="button"
                             onClick={() => openTuteModal(student)}
                             className="p-1.5 border border-[#E4E4E7] hover:border-[#0A0A0A] rounded-sm text-neutral-700 cursor-pointer"
-                            title="Update Tute Dispatch"
-                            aria-label="Update tute dispatch"
+                            title="Manage Tute Packs"
+                            aria-label="Manage tute packs"
                           >
                             <Package className="w-3.5 h-3.5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => openResetPasswordModal(student)}
+                            className="p-1.5 border border-[#E4E4E7] hover:border-[#0A0A0A] rounded-sm text-neutral-700 cursor-pointer"
+                            title="Reset Student Password"
+                            aria-label="Reset student password"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
                           </button>
 
                           <button
@@ -645,6 +852,16 @@ export function AdminStudents() {
                                 <span>Approve</span>
                               </>
                             )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setDeleteModalStudent(student)}
+                            className="p-1.5 border border-[#E4E4E7] hover:border-[#D81B60] hover:text-[#D81B60] rounded-sm text-neutral-500 transition-colors cursor-pointer"
+                            title="Delete Student"
+                            aria-label="Delete student"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </td>
@@ -1151,54 +1368,478 @@ export function AdminStudents() {
         </div>
       )}
 
-      {/* Simple Tute Dispatch Modal */}
+      {/* Multiple Tute Packs Manager Modal */}
       {tuteModalStudent && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true">
-          <div className="w-full max-w-md bg-white border border-[#0A0A0A] rounded-md overflow-hidden">
-            <div className="px-5 py-3.5 bg-[#0A0A0A] text-white flex items-center justify-between">
-              <h3 className="text-sm font-semibold">
-                Tute Dispatch — {tuteModalStudent.full_name}
-              </h3>
-              <button type="button" onClick={() => setTuteModalStudent(null)} className="p-1 text-neutral-400 hover:text-white cursor-pointer">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-2xl bg-white border border-[#0A0A0A] rounded-md overflow-hidden my-auto max-h-[92vh] flex flex-col">
+            <div className="px-5 py-3.5 bg-[#0A0A0A] text-white border-l-4 border-[#F4C400] flex items-center justify-between shrink-0">
+              <div>
+                <h3 className="text-sm font-semibold">
+                  Tute Packs — {tuteModalStudent.full_name}
+                </h3>
+                <p className="text-[11px] text-neutral-400">
+                  Add and track multiple printed tute packs dispatched to this student
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTuteModalStudent(null)}
+                className="p-1 text-neutral-400 hover:text-white cursor-pointer"
+                aria-label="Close modal"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleSaveTuteDispatch} className="p-5 space-y-4 text-xs">
+
+            <div className="p-5 overflow-y-auto flex-1 space-y-5 text-xs">
+              {/* Add New Tute Pack Form */}
+              <form
+                onSubmit={handleAddTutePack}
+                className="p-4 bg-[#F7F7F6] border border-[#E4E4E7] rounded-sm space-y-3"
+              >
+                <p className="font-bold text-[#0A0A0A] uppercase tracking-wide text-[11px]">
+                  Add New Tute Pack
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-[#0A0A0A] mb-1">
+                      Tute Pack Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={newPackForm.title}
+                      onChange={(e) => setNewPackForm({ ...newPackForm, title: e.target.value })}
+                      className="w-full px-3 py-2 bg-white border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#0A0A0A] mb-1">
+                      Month
+                    </label>
+                    <input
+                      type="text"
+                      value={newPackForm.month}
+                      onChange={(e) => setNewPackForm({ ...newPackForm, month: e.target.value })}
+                      className="w-full px-3 py-2 bg-white border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-[#0A0A0A] mb-1">
+                      Batch (Optional)
+                    </label>
+                    <select
+                      value={newPackForm.batch_name}
+                      onChange={(e) =>
+                        setNewPackForm({ ...newPackForm, batch_name: e.target.value })
+                      }
+                      className="w-full px-3 py-2 bg-white border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                    >
+                      <option value="">General / All Batches</option>
+                      {batches.map((b) => (
+                        <option key={b.id} value={b.name}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#0A0A0A] mb-1">
+                      Dispatch Status
+                    </label>
+                    <select
+                      value={newPackForm.status}
+                      onChange={(e) =>
+                        setNewPackForm({
+                          ...newPackForm,
+                          status: e.target.value as TuteDispatchStatus,
+                        })
+                      }
+                      className="w-full px-3 py-2 bg-white border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                    >
+                      <option value="dispatched">Dispatched</option>
+                      <option value="not_dispatched">Not Dispatched</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-[#0A0A0A] mb-1">
+                    Tracking Link (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={newPackForm.tracking_url}
+                    onChange={(e) =>
+                      setNewPackForm({ ...newPackForm, tracking_url: e.target.value })
+                    }
+                    className="w-full px-3 py-2 font-mono bg-white border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                  />
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 font-bold uppercase tracking-wide bg-[#0A0A0A] text-[#F4C400] hover:bg-neutral-800 rounded-sm cursor-pointer disabled:opacity-50"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{saving ? 'Saving...' : 'Add Pack'}</span>
+                  </button>
+                </div>
+              </form>
+
+              {/* Existing Packs List */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h4 className="font-bold text-[#0A0A0A]">
+                    Recorded Tute Packs ({tutePacksDraft.length})
+                  </h4>
+                </div>
+
+                {tutePacksDraft.length === 0 ? (
+                  <div className="p-6 text-center text-neutral-500 border border-[#E4E4E7] rounded-sm">
+                    No tute packs recorded for this student yet. Add one above.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#E4E4E7] border border-[#E4E4E7] rounded-sm">
+                    {tutePacksDraft.map((pack) => {
+                      const safeUrl = sanitizeExternalUrl(pack.tracking_url);
+                      return (
+                        <div
+                          key={pack.id}
+                          className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-[#0A0A0A]">{pack.title}</span>
+                              <TuteDispatchTag status={pack.status} />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-neutral-500 tabular-nums">
+                              {pack.month && <span>{pack.month}</span>}
+                              {pack.batch_name && (
+                                <>
+                                  {pack.month && <span aria-hidden="true">·</span>}
+                                  <span>{pack.batch_name}</span>
+                                </>
+                              )}
+                              {pack.dispatched_at && (
+                                <>
+                                  {(pack.month || pack.batch_name) && <span aria-hidden="true">·</span>}
+                                  <span>Sent {formatShortDate(pack.dispatched_at)}</span>
+                                </>
+                              )}
+                            </div>
+                            {safeUrl && (
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#D81B60] hover:underline"
+                              >
+                                <span>Open Tracking Link</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+
+                          <div className="inline-flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleToggleTutePackStatus(pack.id)}
+                              className="px-2.5 py-1.5 text-[11px] font-semibold border border-[#E4E4E7] hover:border-[#0A0A0A] rounded-sm text-[#0A0A0A] cursor-pointer disabled:opacity-50"
+                            >
+                              {pack.status === 'dispatched'
+                                ? 'Mark Not Sent'
+                                : 'Mark Dispatched'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleDeleteTutePack(pack.id)}
+                              className="p-1.5 border border-[#E4E4E7] hover:border-[#D81B60] hover:text-[#D81B60] rounded-sm text-neutral-500 cursor-pointer disabled:opacity-50"
+                              title="Remove pack"
+                              aria-label="Remove pack"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-[#F7F7F6] border-t border-[#E4E4E7] flex justify-end shrink-0">
+              <button
+                type="button"
+                onClick={() => setTuteModalStudent(null)}
+                className="px-4 py-2 text-xs font-semibold bg-[#0A0A0A] text-white rounded-sm cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reset Student Password Modal */}
+      {resetModalStudent && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white border border-[#0A0A0A] rounded-md overflow-hidden">
+            <div className="px-5 py-3.5 bg-[#0A0A0A] text-white border-l-4 border-[#F4C400] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold">Reset Student Password</h3>
+                <p className="text-[11px] text-neutral-400 font-mono">
+                  {resetModalStudent.full_name} · {resetModalStudent.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetModalStudent(null)}
+                className="p-1 text-neutral-400 hover:text-white cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleResetPassword} className="p-5 space-y-4 text-xs">
               <div>
                 <label className="block font-semibold text-[#0A0A0A] mb-1.5">
-                  Printed Tute Status
+                  New Password (minimum 6 characters) *
                 </label>
-                <select
-                  value={tuteStatus}
-                  onChange={(e) => setTuteStatus(e.target.value as TuteDispatchStatus)}
-                  className="w-full px-3 py-2 border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm bg-white"
-                >
-                  <option value="not_dispatched">Not Dispatched</option>
-                  <option value="dispatched">Dispatched</option>
-                </select>
+                <div className="relative">
+                  <input
+                    type={showNewPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="w-full pl-3 pr-10 py-2 border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPassword((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-[#0A0A0A] cursor-pointer"
+                    aria-label={showNewPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showNewPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+                <p className="text-[11px] text-neutral-500 mt-1.5">
+                  Share this new password directly with the student so they can sign in immediately.
+                </p>
               </div>
-
-              <div>
-                <label className="block font-semibold text-[#0A0A0A] mb-1.5">
-                  Optional Tracking Link
-                </label>
-                <input
-                  type="url"
-                  value={tuteTrackingUrl}
-                  onChange={(e) => setTuteTrackingUrl(e.target.value)}
-                  className="w-full px-3 py-2 font-mono border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
-                />
-              </div>
-
               <div className="flex justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
-                <button type="button" onClick={() => setTuteModalStudent(null)} className="px-4 py-2 border border-[#E4E4E7] rounded-sm cursor-pointer">
+                <button
+                  type="button"
+                  onClick={() => setResetModalStudent(null)}
+                  className="px-4 py-2 border border-[#E4E4E7] rounded-sm cursor-pointer"
+                >
                   Cancel
                 </button>
-                <button type="submit" disabled={saving} className="px-4 py-2 font-semibold bg-[#0A0A0A] text-[#F4C400] rounded-sm cursor-pointer disabled:opacity-50">
-                  {saving ? 'Saving...' : 'Save Dispatch Status'}
+                <button
+                  type="submit"
+                  disabled={saving || newPassword.length < 6}
+                  className="px-4 py-2 font-bold uppercase tracking-wide bg-[#0A0A0A] text-[#F4C400] hover:bg-neutral-800 rounded-sm cursor-pointer disabled:opacity-50"
+                >
+                  {saving ? 'Updating...' : 'Set New Password'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Manual / WhatsApp Payment Modal */}
+      {manualPayStudent && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white border border-[#0A0A0A] rounded-md overflow-hidden">
+            <div className="px-5 py-3.5 bg-[#0A0A0A] text-white border-l-4 border-[#F4C400] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold">Record Manual / WhatsApp Payment</h3>
+                <p className="text-[11px] text-neutral-400 font-mono">
+                  {manualPayStudent.full_name} · {manualPayStudent.student_code}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManualPayStudent(null)}
+                className="p-1 text-neutral-400 hover:text-white cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleRecordManualPayment} className="p-5 space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-[#0A0A0A] mb-1">Batch *</label>
+                <select
+                  required
+                  value={manualPayForm.batch_id}
+                  onChange={(e) => {
+                    const bId = e.target.value;
+                    const found = batches.find((b) => b.id === bId);
+                    setManualPayForm({
+                      ...manualPayForm,
+                      batch_id: bId,
+                      amount: found ? String(found.monthly_fee) : manualPayForm.amount,
+                    });
+                  }}
+                  className="w-full px-3 py-2 bg-white border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                >
+                  <option value="" disabled>
+                    Select a batch
+                  </option>
+                  {batches.map((b) => {
+                    const isEnrolled = (manualPayStudent.enrolled_batch_ids || []).includes(b.id);
+                    return (
+                      <option key={b.id} value={b.id}>
+                        {b.name} — {formatLKR(b.monthly_fee)}
+                        {isEnrolled ? ' (Enrolled)' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#0A0A0A] mb-1">Class Month *</label>
+                  <input
+                    type="text"
+                    required
+                    value={manualPayForm.month}
+                    onChange={(e) =>
+                      setManualPayForm({ ...manualPayForm, month: e.target.value })
+                    }
+                    className="w-full px-3 py-2 border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#0A0A0A] mb-1">
+                    Amount (LKR) *
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    min={0}
+                    value={manualPayForm.amount}
+                    onChange={(e) =>
+                      setManualPayForm({ ...manualPayForm, amount: e.target.value })
+                    }
+                    className="w-full px-3 py-2 font-mono border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-[#0A0A0A] mb-1">
+                  Reference / Note (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={manualPayForm.reference_no}
+                  onChange={(e) =>
+                    setManualPayForm({ ...manualPayForm, reference_no: e.target.value })
+                  }
+                  className="w-full px-3 py-2 font-mono border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                />
+                <p className="text-[11px] text-neutral-500 mt-1">
+                  This marks the payment immediately as Approved and updates the student&apos;s monthly card and total income.
+                </p>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
+                <button
+                  type="button"
+                  onClick={() => setManualPayStudent(null)}
+                  className="px-4 py-2 border border-[#E4E4E7] rounded-sm cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving || !manualPayForm.batch_id}
+                  className="px-4 py-2 font-bold uppercase tracking-wide bg-[#0A0A0A] text-[#F4C400] hover:bg-neutral-800 rounded-sm cursor-pointer disabled:opacity-50"
+                >
+                  {saving ? 'Recording...' : 'Mark as Paid'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Student Confirmation Modal */}
+      {deleteModalStudent && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white border border-[#D81B60] rounded-md overflow-hidden">
+            <div className="px-5 py-3.5 bg-[#0A0A0A] text-white border-l-4 border-[#D81B60] flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Delete Student Account</h3>
+              <button
+                type="button"
+                onClick={() => setDeleteModalStudent(null)}
+                className="p-1 text-neutral-400 hover:text-white cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3 bg-[#F7F7F6] border-l-2 border-[#D81B60] space-y-1">
+                <p className="font-bold text-[#0A0A0A]">{deleteModalStudent.full_name}</p>
+                <p className="font-mono text-neutral-600">
+                  {deleteModalStudent.student_code} · {deleteModalStudent.email}
+                </p>
+              </div>
+              <p className="text-neutral-700 leading-relaxed">
+                This will permanently remove the student&apos;s login account, batch enrollments, tute records, and payment history. This action cannot be undone.
+              </p>
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
+                <button
+                  type="button"
+                  onClick={() => setDeleteModalStudent(null)}
+                  className="px-4 py-2 border border-[#E4E4E7] rounded-sm cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleConfirmDeleteStudent}
+                  className="px-4 py-2 font-bold uppercase tracking-wide bg-[#D81B60] text-white hover:bg-[#b81550] rounded-sm cursor-pointer disabled:opacity-50"
+                >
+                  {saving ? 'Deleting...' : 'Delete Permanently'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

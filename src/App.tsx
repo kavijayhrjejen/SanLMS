@@ -23,6 +23,7 @@ import { AdminLessons } from './components/admin/AdminLessons';
 import { AdminNotices } from './components/admin/AdminNotices';
 import { AdminStudents } from './components/admin/AdminStudents';
 import { AdminPayments } from './components/admin/AdminPayments';
+import { AdminIncome } from './components/admin/AdminIncome';
 import { AdminSettings } from './components/admin/AdminSettings';
 
 function AuthLoadingScreen() {
@@ -98,6 +99,7 @@ export default function App() {
             <Route path="notices" element={<AdminNotices />} />
             <Route path="students" element={<AdminStudents />} />
             <Route path="payments" element={<AdminPayments />} />
+            <Route path="income" element={<AdminIncome />} />
             <Route path="settings" element={<AdminSettings />} />
           </Route>
 

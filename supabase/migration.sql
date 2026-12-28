@@ -200,3 +200,21 @@ CREATE POLICY "Public read site_settings" ON public.site_settings
 DROP POLICY IF EXISTS "Users read own profile" ON public.users;
 CREATE POLICY "Users read own profile" ON public.users
   FOR SELECT USING (auth.uid() = id);
+
+-- 9. Multiple Printed Tute Packs per Student
+CREATE TABLE IF NOT EXISTS public.tute_dispatches (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  month TEXT DEFAULT '',
+  batch_name TEXT DEFAULT '',
+  status VARCHAR(20) NOT NULL DEFAULT 'not_dispatched'
+    CHECK (status IN ('dispatched', 'not_dispatched')),
+  tracking_url TEXT DEFAULT '',
+  dispatched_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tute_dispatches_user ON public.tute_dispatches(user_id);
+ALTER TABLE public.tute_dispatches ENABLE ROW LEVEL SECURITY;
+

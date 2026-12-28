@@ -1,8 +1,11 @@
 import React, { useState } from 'react';
-import { Calendar, ExternalLink, FileText, Search } from 'lucide-react';
-import { useAuth } from '../../context/AuthContext';
+import { Calendar, ExternalLink, FileText, Package, Search } from 'lucide-react';
 import { useStudentData } from '../../context/StudentDataContext';
-import { formatDateTimeIST, sanitizeExternalUrl } from '../../lib/urlSafety';
+import {
+  formatDateTimeIST,
+  formatShortDate,
+  sanitizeExternalUrl,
+} from '../../lib/urlSafety';
 import {
   LiveStatusTag,
   SessionTypeTag,
@@ -10,7 +13,6 @@ import {
 } from '../shared/StatusBadge';
 
 export function StudentTutes() {
-  const { siteSettings } = useAuth();
   const { profile, liveClasses, lessons } = useStudentData();
   const [search, setSearch] = useState('');
 
@@ -25,7 +27,8 @@ export function StudentTutes() {
     );
   });
 
-  const safeTrackingUrl = sanitizeExternalUrl(profile?.tute_tracking_url);
+  const tutePacks = profile?.tute_packs || [];
+  const dispatchedCount = tutePacks.filter((p) => p.status === 'dispatched').length;
 
   return (
     <div className="space-y-6">
@@ -35,29 +38,86 @@ export function StudentTutes() {
             Schedule & PDF Tutes
           </h2>
           <p className="text-xs text-neutral-500 mt-0.5">
-            All upcoming sessions and Google Drive view-only workbooks for your enrolled batches.
+            Track your printed tute packs, upcoming live sessions, and view-only PDF workbooks.
           </p>
         </div>
 
-        {/* Simple Tute Dispatch Status (No complex courier tracker) */}
-        <div className="flex items-center gap-3 text-xs bg-white border border-[#E4E4E7] rounded-sm px-3.5 py-2 shrink-0">
-          <span className="text-neutral-500">Printed Pack ({siteSettings.current_month}):</span>
-          <TuteDispatchTag
-            status={profile?.tute_dispatch_status || 'not_dispatched'}
-          />
-          {safeTrackingUrl && (
-            <a
-              href={safeTrackingUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 font-semibold text-[#D81B60] hover:underline whitespace-nowrap"
-            >
-              <span>Track</span>
-              <ExternalLink className="w-3 h-3" />
-            </a>
-          )}
+        <div className="flex items-center gap-2 text-xs bg-white border border-[#E4E4E7] rounded-sm px-3.5 py-2 shrink-0 font-mono tabular-nums">
+          <Package className="w-3.5 h-3.5 text-[#D81B60]" />
+          <span className="text-neutral-600">
+            Printed Packs:{' '}
+            <strong className="text-[#0A0A0A]">
+              {dispatchedCount}/{tutePacks.length}
+            </strong>{' '}
+            Dispatched
+          </span>
         </div>
       </div>
+
+      {/* Printed Tute Packs & Dispatch Status (Supports Multiple Packs) */}
+      <section className="bg-white border border-[#E4E4E7] rounded-sm overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#E4E4E7] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Package className="w-4 h-4 text-[#D81B60]" />
+            <h3 className="text-sm font-semibold text-[#0A0A0A]">
+              Printed Tute Packs & Dispatch Status
+            </h3>
+          </div>
+          <span className="font-mono text-xs text-neutral-500 tabular-nums">
+            {tutePacks.length} {tutePacks.length === 1 ? 'Pack' : 'Packs'}
+          </span>
+        </div>
+        {tutePacks.length === 0 ? (
+          <div className="p-6 text-xs text-neutral-500 text-center">
+            No printed tute packs have been recorded for your account yet.
+          </div>
+        ) : (
+          <div className="divide-y divide-[#E4E4E7]">
+            {tutePacks.map((pack) => {
+              const safeUrl = sanitizeExternalUrl(pack.tracking_url);
+              return (
+                <div
+                  key={pack.id}
+                  className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[#F7F7F6]/60"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h4 className="text-sm font-semibold text-[#0A0A0A]">{pack.title}</h4>
+                      <TuteDispatchTag status={pack.status} />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-neutral-500 tabular-nums">
+                      {pack.month && <span>{pack.month}</span>}
+                      {pack.batch_name && (
+                        <>
+                          {pack.month && <span aria-hidden="true">·</span>}
+                          <span>{pack.batch_name}</span>
+                        </>
+                      )}
+                      {pack.dispatched_at && (
+                        <>
+                          {(pack.month || pack.batch_name) && <span aria-hidden="true">·</span>}
+                          <span>Dispatched {formatShortDate(pack.dispatched_at)}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {safeUrl && (
+                    <a
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-[#E4E4E7] hover:border-[#0A0A0A] text-[#0A0A0A] rounded-sm transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
+                    >
+                      <span>Track Package</span>
+                      <ExternalLink className="w-3.5 h-3.5 text-[#D81B60]" />
+                    </a>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* Upcoming Flexible Schedule */}
       <section className="bg-white border border-[#E4E4E7] rounded-sm overflow-hidden">

@@ -12,6 +12,16 @@ export type LiveClassStatus = 'scheduled' | 'rescheduled' | 'cancelled' | 'compl
 
 export type TuteDispatchStatus = 'dispatched' | 'not_dispatched';
 
+export interface TutePack {
+  id: string;
+  title: string;
+  month: string;
+  batch_name?: string;
+  status: TuteDispatchStatus;
+  tracking_url: string;
+  dispatched_at: string | null;
+}
+
 export interface BankAccountDetails {
   bankName: string;
   branchName: string;
@@ -45,6 +55,7 @@ export interface UserProfile {
   active_session_id?: string | null;
   tute_dispatch_status: TuteDispatchStatus;
   tute_tracking_url: string | null;
+  tute_packs?: TutePack[];
   last_paper_score: number | null;
   last_paper_rank: number | null;
   created_at?: string;

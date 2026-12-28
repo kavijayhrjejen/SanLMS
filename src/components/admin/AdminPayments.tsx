@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import {
+  Banknote,
   Check,
   Eye,
   MessageCircle,
+  Plus,
   Trash2,
   X,
   XCircle,
@@ -22,7 +24,7 @@ import { PaymentStatusTag } from '../shared/StatusBadge';
 
 export function AdminPayments() {
   const { siteSettings, pushToast } = useAuth();
-  const { payments, refresh } = useAdminData();
+  const { payments, students, batches, refresh } = useAdminData();
 
   const [statusFilter, setStatusFilter] = useState<'all' | PaymentStatus>('pending');
   const [inspectingSlip, setInspectingSlip] = useState<PaymentRecord | null>(null);
@@ -33,6 +35,16 @@ export function AdminPayments() {
   const [rejectionReason, setRejectionReason] = useState('');
   const [zoomed, setZoomed] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  // Manual / WhatsApp Payment Modal
+  const [manualModalOpen, setManualModalOpen] = useState(false);
+  const [manualForm, setManualForm] = useState({
+    user_id: '',
+    batch_id: '',
+    month: '',
+    amount: '',
+    reference_no: '',
+  });
 
   // Post-decision state so Admin gets an immediate 1-Click Notify on WhatsApp CTA right inside the modal
   const [reviewedOutcome, setReviewedOutcome] = useState<{
@@ -151,15 +163,77 @@ export function AdminPayments() {
         })
       : null;
 
+  const openManualPaymentModal = () => {
+    setManualForm({
+      user_id: '',
+      batch_id: '',
+      month: siteSettings.current_month || '',
+      amount: '',
+      reference_no: '',
+    });
+    setManualModalOpen(true);
+  };
+
+  const handleManualStudentChange = (studentId: string) => {
+    const stu = students.find((s) => s.id === studentId);
+    const enrolled = stu?.enrolled_batch_ids || [];
+    const defaultBatchId = enrolled[0] || batches[0]?.id || '';
+    const foundBatch = batches.find((b) => b.id === defaultBatchId);
+    setManualForm((prev) => ({
+      ...prev,
+      user_id: studentId,
+      batch_id: defaultBatchId,
+      amount: foundBatch ? String(foundBatch.monthly_fee) : prev.amount,
+    }));
+  };
+
+  const handleManualSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await apiFetch('/api/admin/payments/manual', {
+        method: 'POST',
+        body: JSON.stringify({
+          user_id: manualForm.user_id,
+          batch_id: manualForm.batch_id,
+          month: manualForm.month,
+          amount: manualForm.amount === '' ? undefined : Number(manualForm.amount),
+          reference_no: manualForm.reference_no,
+        }),
+      });
+      const stu = students.find((s) => s.id === manualForm.user_id);
+      pushToast(
+        `Recorded manual payment for ${stu?.full_name || 'student'} (${manualForm.month})`,
+        'success'
+      );
+      setManualModalOpen(false);
+      await refresh();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to record manual payment', 'warning');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div className="pb-4 border-b border-[#E4E4E7]">
-        <h2 className="text-lg font-bold tracking-tight text-[#0A0A0A]">
-          Payment Slip Verification
-        </h2>
-        <p className="text-xs text-neutral-500 mt-0.5">
-          Inspect uploaded bank transfer slips, approve or reject in one click, and notify students via WhatsApp.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-4 border-b border-[#E4E4E7]">
+        <div>
+          <h2 className="text-lg font-bold tracking-tight text-[#0A0A0A]">
+            Payment Slip Verification
+          </h2>
+          <p className="text-xs text-neutral-500 mt-0.5">
+            Inspect uploaded bank transfer slips, record manual WhatsApp payments, and notify students in one click.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={openManualPaymentModal}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold uppercase tracking-wide bg-[#0A0A0A] text-[#F4C400] hover:bg-neutral-800 rounded-sm transition-colors cursor-pointer whitespace-nowrap self-start sm:self-auto"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>Manual / WhatsApp Payment</span>
+        </button>
       </div>
 
       {/* Filter Tabs */}
@@ -339,11 +413,16 @@ export function AdminPayments() {
                     />
                   </div>
                 ) : (
-                  <p className="text-xs text-neutral-500">
-                    {inspectingSlip.slip_key
-                      ? 'Unable to preview receipt image.'
-                      : 'Slip image has been deleted.'}
-                  </p>
+                  <div className="text-center space-y-2 max-w-xs">
+                    <Banknote className="w-6 h-6 text-neutral-400 mx-auto" />
+                    <p className="text-xs text-neutral-600">
+                      {inspectingSlip.slip_key
+                        ? 'Unable to preview receipt image.'
+                        : inspectingSlip.slip_file_name === 'Manual / WhatsApp Payment'
+                          ? 'Recorded manually by administrator (WhatsApp / Cash payment — no slip uploaded in portal).'
+                          : 'Slip image has been deleted.'}
+                    </p>
+                  </div>
                 )}
 
                 <div className="mt-3 flex items-center justify-between gap-3 w-full text-[11px] font-mono text-neutral-500">
@@ -495,6 +574,141 @@ export function AdminPayments() {
                 </div>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Manual / WhatsApp Payment Entry Modal */}
+      {manualModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Record Manual or WhatsApp Payment"
+        >
+          <div className="w-full max-w-md bg-white border border-[#0A0A0A] rounded-md overflow-hidden">
+            <div className="px-5 py-3.5 bg-[#0A0A0A] text-white border-l-4 border-[#F4C400] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold">Record Manual / WhatsApp Payment</h3>
+                <p className="text-[11px] text-neutral-400">
+                  Mark a student paid when they send their receipt via WhatsApp or cash
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManualModalOpen(false)}
+                className="p-1 text-neutral-400 hover:text-white cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleManualSubmit} className="p-5 space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-[#0A0A0A] mb-1">Student *</label>
+                <select
+                  required
+                  value={manualForm.user_id}
+                  onChange={(e) => handleManualStudentChange(e.target.value)}
+                  className="w-full px-3 py-2 bg-white border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                >
+                  <option value="" disabled>
+                    Select a student
+                  </option>
+                  {students.map((stu) => (
+                    <option key={stu.id} value={stu.id}>
+                      {stu.full_name} ({stu.student_code || stu.phone})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-[#0A0A0A] mb-1">Batch *</label>
+                <select
+                  required
+                  value={manualForm.batch_id}
+                  onChange={(e) => {
+                    const bId = e.target.value;
+                    const found = batches.find((b) => b.id === bId);
+                    setManualForm({
+                      ...manualForm,
+                      batch_id: bId,
+                      amount: found ? String(found.monthly_fee) : manualForm.amount,
+                    });
+                  }}
+                  className="w-full px-3 py-2 bg-white border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                >
+                  <option value="" disabled>
+                    Select a batch
+                  </option>
+                  {batches.map((b) => {
+                    const selectedStudent = students.find((s) => s.id === manualForm.user_id);
+                    const isEnrolled = (selectedStudent?.enrolled_batch_ids || []).includes(b.id);
+                    return (
+                      <option key={b.id} value={b.id}>
+                        {b.name} — {formatLKR(b.monthly_fee)}
+                        {isEnrolled ? ' (Enrolled)' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#0A0A0A] mb-1">Class Month *</label>
+                  <input
+                    type="text"
+                    required
+                    value={manualForm.month}
+                    onChange={(e) => setManualForm({ ...manualForm, month: e.target.value })}
+                    className="w-full px-3 py-2 border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#0A0A0A] mb-1">
+                    Amount (LKR) *
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    min={0}
+                    value={manualForm.amount}
+                    onChange={(e) => setManualForm({ ...manualForm, amount: e.target.value })}
+                    className="w-full px-3 py-2 font-mono border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-[#0A0A0A] mb-1">
+                  Reference / Note (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={manualForm.reference_no}
+                  onChange={(e) => setManualForm({ ...manualForm, reference_no: e.target.value })}
+                  className="w-full px-3 py-2 font-mono border border-[#E4E4E7] focus:border-[#D81B60] focus:outline-none rounded-sm"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
+                <button
+                  type="button"
+                  onClick={() => setManualModalOpen(false)}
+                  className="px-4 py-2 border border-[#E4E4E7] rounded-sm cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy || !manualForm.user_id || !manualForm.batch_id}
+                  className="px-4 py-2 font-bold uppercase tracking-wide bg-[#0A0A0A] text-[#F4C400] hover:bg-neutral-800 rounded-sm cursor-pointer disabled:opacity-50"
+                >
+                  {busy ? 'Recording...' : 'Mark as Paid'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

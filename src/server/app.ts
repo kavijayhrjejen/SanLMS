@@ -23,7 +23,7 @@ import {
   sanitizeAssetUrl,
   sanitizeExternalUrl,
 } from '../lib/urlSafety.js';
-import type { SiteSettings, UserProfile } from '../types/lms.js';
+import type { SiteSettings, TutePack, UserProfile } from '../types/lms.js';
 
 // Load local env files if present without overriding runtime-injected secrets
 dotenv.config({ path: '.env.local' });
@@ -232,6 +232,12 @@ function extractMissingColumnName(err: { message?: string } | null | undefined):
 
 type AdminClient = ReturnType<typeof requireSupabaseAdmin>;
 
+function extractNotNullColumnName(err: { code?: string; message?: string } | null | undefined): string | null {
+  if (!err || err.code !== '23502') return null;
+  const match = err.message?.match(/null value in column "([a-zA-Z0-9_]+)"/i);
+  return match?.[1] || null;
+}
+
 async function insertSchemaAdaptive(
   admin: AdminClient,
   table: string,
@@ -249,9 +255,17 @@ async function insertSchemaAdaptive(
   const aliases = options?.aliases || {};
   const triedAliases = new Map<string, number>();
 
+  // Reverse alias lookup so a 23502 NOT NULL error on an aliased column (e.g. month_year) can be auto-filled
+  const reverseAlias = new Map<string, string>();
+  for (const [canonical, alts] of Object.entries(aliases)) {
+    for (const alt of alts) {
+      reverseAlias.set(alt, canonical);
+    }
+  }
+
   let lastError: { code?: string; message?: string; details?: string; hint?: string } | null = null;
 
-  for (let attempt = 0; attempt < 15; attempt++) {
+  for (let attempt = 0; attempt < 20; attempt++) {
     const { data, error } = await admin
       .schema('public')
       .from(table)
@@ -264,6 +278,17 @@ async function insertSchemaAdaptive(
     }
 
     lastError = error;
+
+    // Handle NOT NULL violation on an aliased column (e.g., month_year)
+    const notNullCol = extractNotNullColumnName(error);
+    if (notNullCol && !(notNullCol in payload)) {
+      const canonical = reverseAlias.get(notNullCol);
+      if (canonical && canonical in initialPayload) {
+        payload[notNullCol] = initialPayload[canonical];
+        continue;
+      }
+    }
+
     const missingCol = extractMissingColumnName(error);
     if (!error || !isMissingColumnError(error) || !missingCol || !(missingCol in payload)) {
       break;
@@ -391,7 +416,7 @@ function normalizeLessonRow(row: Record<string, unknown>, batchName?: string) {
     id: String(row.id || ''),
     batch_id: String(row.batch_id || ''),
     batch_name: batchName || (typeof row.batch_name === 'string' ? row.batch_name : 'Batch'),
-    month: String(row.month || ''),
+    month: String(row.month || row.month_year || row.month_label || ''),
     lesson_number: String(row.lesson_number || 'L-01'),
     title: String(row.title || ''),
     description: String(row.description || ''),
@@ -415,7 +440,7 @@ function normalizePaymentRow(
     id: String(row.id || ''),
     user_id: String(row.user_id || ''),
     batch_id: String(row.batch_id || ''),
-    month: String(row.month || ''),
+    month: String(row.month || row.month_year || row.month_label || ''),
     amount: Number(row.amount) || 0,
     reference_no: String(row.reference_no || 'BANK-TRANSFER'),
     slip_key: slipKey,
@@ -431,6 +456,73 @@ function normalizePaymentRow(
   };
 }
 
+const TUTE_PACKS_PREFIX = 'tutes_json:';
+
+function sanitizeTutePacks(rawInput: unknown): TutePack[] {
+  if (!Array.isArray(rawInput)) return [];
+  const packs: TutePack[] = [];
+  for (const item of rawInput) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const title = String(obj.title || '').trim();
+    if (!title) continue;
+    const rawUrl = typeof obj.tracking_url === 'string' ? obj.tracking_url.trim() : '';
+    const safeUrl = rawUrl ? sanitizeExternalUrl(rawUrl) || '' : '';
+    const status = obj.status === 'dispatched' ? 'dispatched' : 'not_dispatched';
+    packs.push({
+      id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : crypto.randomUUID(),
+      title: title.slice(0, 140),
+      month: String(obj.month || '').trim().slice(0, 40),
+      batch_name: typeof obj.batch_name === 'string' ? obj.batch_name.trim().slice(0, 120) : '',
+      status,
+      tracking_url: safeUrl,
+      dispatched_at:
+        status === 'dispatched'
+          ? typeof obj.dispatched_at === 'string' && obj.dispatched_at.trim()
+            ? obj.dispatched_at
+            : new Date().toISOString()
+          : null,
+    });
+  }
+  return packs.slice(0, 100);
+}
+
+function parseTutePacksFromUserRow(row: Record<string, unknown>): TutePack[] {
+  const rawTracking = typeof row.tute_tracking_url === 'string' ? row.tute_tracking_url.trim() : '';
+  if (rawTracking.startsWith(TUTE_PACKS_PREFIX)) {
+    try {
+      const parsed = JSON.parse(rawTracking.slice(TUTE_PACKS_PREFIX.length));
+      return sanitizeTutePacks(parsed);
+    } catch {
+      return [];
+    }
+  }
+  if (Array.isArray(row.tute_packs)) {
+    return sanitizeTutePacks(row.tute_packs);
+  }
+  const legacyUrl = rawTracking ? sanitizeExternalUrl(rawTracking) || '' : '';
+  const legacyDispatched = row.tute_dispatch_status === 'dispatched';
+  if (legacyDispatched || legacyUrl) {
+    return [
+      {
+        id: 'legacy-pack',
+        title: 'Printed Tute Pack',
+        month: '',
+        batch_name: '',
+        status: legacyDispatched ? 'dispatched' : 'not_dispatched',
+        tracking_url: legacyUrl,
+        dispatched_at: null,
+      },
+    ];
+  }
+  return [];
+}
+
+function serializeTutePacksToTrackingField(packs: TutePack[]): string | null {
+  if (packs.length === 0) return null;
+  return `${TUTE_PACKS_PREFIX}${JSON.stringify(packs)}`;
+}
+
 function deriveUserStatus(row: Record<string, unknown>): 'active' | 'pending' | 'blocked' {
   if (typeof row.status === 'string' && ['active', 'pending', 'blocked'].includes(row.status)) {
     return row.status as 'active' | 'pending' | 'blocked';
@@ -440,9 +532,19 @@ function deriveUserStatus(row: Record<string, unknown>): 'active' | 'pending' | 
   return 'active';
 }
 
-function normalizeUserRow(row: Record<string, unknown>): UserProfile {
+function normalizeUserRow(row: Record<string, unknown>, extraPacks?: TutePack[]): UserProfile {
   const id = String(row.id || '');
   const status = deriveUserStatus(row);
+  const parsedPacks =
+    extraPacks && extraPacks.length > 0 ? extraPacks : parseTutePacksFromUserRow(row);
+  const anyDispatched = parsedPacks.some((p) => p.status === 'dispatched');
+  const firstTrackUrl =
+    parsedPacks.find((p) => p.tracking_url)?.tracking_url ||
+    (typeof row.tute_tracking_url === 'string' &&
+    !row.tute_tracking_url.startsWith(TUTE_PACKS_PREFIX)
+      ? row.tute_tracking_url
+      : null);
+
   return {
     id,
     student_code: String(
@@ -458,9 +560,15 @@ function normalizeUserRow(row: Record<string, unknown>): UserProfile {
     active_session_id:
       typeof row.active_session_id === 'string' ? row.active_session_id : null,
     tute_dispatch_status:
-      row.tute_dispatch_status === 'dispatched' ? 'dispatched' : 'not_dispatched',
-    tute_tracking_url:
-      typeof row.tute_tracking_url === 'string' ? row.tute_tracking_url : null,
+      parsedPacks.length > 0
+        ? anyDispatched
+          ? 'dispatched'
+          : 'not_dispatched'
+        : row.tute_dispatch_status === 'dispatched'
+          ? 'dispatched'
+          : 'not_dispatched',
+    tute_tracking_url: firstTrackUrl,
+    tute_packs: parsedPacks,
     last_paper_score:
       typeof row.last_paper_score === 'number' ? row.last_paper_score : null,
     last_paper_rank:
@@ -1325,6 +1433,7 @@ export function createApiApp(): express.Express {
           {
             requiredKeys: ['user_id', 'batch_id', 'month'],
             aliases: {
+              month: ['month_year', 'month_label'],
               slip_key: ['slip_url', 'receipt_url'],
             },
           }
@@ -1427,7 +1536,8 @@ export function createApiApp(): express.Express {
       const cardStatusByUser = new Map<string, Record<string, 'paid' | 'pending' | 'unpaid'>>();
 
       (paymentsRes.data || []).forEach((p) => {
-        if (p.month !== currentMonth) return;
+        const pMonth = String(p.month || p.month_year || p.month_label || '');
+        if (pMonth !== currentMonth) return;
         const map = cardStatusByUser.get(p.user_id) || {};
         if (p.status === 'approved') {
           map[p.batch_id] = 'paid';
@@ -1930,6 +2040,7 @@ export function createApiApp(): express.Express {
         {
           requiredKeys: ['batch_id', 'title'],
           aliases: {
+            month: ['month_year', 'month_label'],
             youtube_video_id: ['video_id', 'youtube_id', 'video_url'],
             drive_tute_url: ['tute_url', 'pdf_url', 'notes_url'],
           },
@@ -1971,6 +2082,7 @@ export function createApiApp(): express.Express {
 
       const { data, error } = await updateSchemaAdaptive(admin, 'lessons', req.params.id, updates, {
         aliases: {
+          month: ['month_year', 'month_label'],
           youtube_video_id: ['video_id', 'youtube_id', 'video_url'],
           drive_tute_url: ['tute_url', 'pdf_url', 'notes_url'],
         },
@@ -2307,6 +2419,316 @@ export function createApiApp(): express.Express {
       return res.json({ student: normalizeUserRow(data as Record<string, unknown>) });
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to update student');
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- Student Multiple Tute Packs ---
+  app.put('/api/admin/students/:id/tute-packs', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const studentId = req.params.id;
+      const rawPacks = req.body?.tute_packs;
+      if (!Array.isArray(rawPacks)) {
+        return res.status(400).json({ error: 'Invalid tute packs list.' });
+      }
+
+      // Validate any provided tracking URLs strictly before saving
+      for (const raw of rawPacks) {
+        if (raw && typeof raw === 'object') {
+          const rawUrl = typeof (raw as Record<string, unknown>).tracking_url === 'string'
+            ? String((raw as Record<string, unknown>).tracking_url).trim()
+            : '';
+          if (rawUrl && !sanitizeExternalUrl(rawUrl)) {
+            return res.status(400).json({ error: 'Each tracking link must be a valid http(s) URL.' });
+          }
+        }
+      }
+
+      const packs = sanitizeTutePacks(rawPacks);
+      const anyDispatched = packs.some((p) => p.status === 'dispatched');
+
+      const { data: existingRow, error: fetchErr } = await admin
+        .schema('public')
+        .from('users')
+        .select('*')
+        .eq('id', studentId)
+        .eq('role', 'student')
+        .maybeSingle();
+
+      if (fetchErr) {
+        return res.status(400).json({
+          error: formatSupabaseError('Unable to load student record', fetchErr),
+        });
+      }
+      if (!existingRow) {
+        return res.status(404).json({ error: 'Student not found.' });
+      }
+
+      const rowKeys = new Set(Object.keys(existingRow as Record<string, unknown>));
+      const updates: Record<string, unknown> = {};
+      if (rowKeys.has('tute_tracking_url')) {
+        updates.tute_tracking_url = serializeTutePacksToTrackingField(packs);
+      }
+      if (rowKeys.has('tute_dispatch_status')) {
+        updates.tute_dispatch_status = anyDispatched ? 'dispatched' : 'not_dispatched';
+      }
+
+      let updatedRow: Record<string, unknown> = existingRow as Record<string, unknown>;
+      if (Object.keys(updates).length > 0) {
+        const { data, error: updErr } = await admin
+          .schema('public')
+          .from('users')
+          .update(updates)
+          .eq('id', studentId)
+          .eq('role', 'student')
+          .select('*')
+          .single();
+
+        if (updErr) throw updErr;
+        if (data) updatedRow = data as Record<string, unknown>;
+      } else {
+        // Fallback if users table lacks tute_tracking_url column: try public.tute_dispatches table
+        const { error: delErr } = await admin
+          .schema('public')
+          .from('tute_dispatches')
+          .delete()
+          .eq('user_id', studentId);
+        if (delErr) {
+          throw new Error(
+            'Unable to save tute packs. Ensure your users table has tute_tracking_url or run migration.sql.'
+          );
+        }
+        if (packs.length > 0) {
+          const { error: insErr } = await admin
+            .schema('public')
+            .from('tute_dispatches')
+            .insert(
+              packs.map((p) => ({
+                user_id: studentId,
+                title: p.title,
+                month: p.month,
+                batch_name: p.batch_name || '',
+                status: p.status,
+                tracking_url: p.tracking_url || '',
+                dispatched_at: p.dispatched_at,
+              }))
+            );
+          if (insErr) throw insErr;
+        }
+      }
+
+      return res.json({ student: normalizeUserRow(updatedRow, packs) });
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Failed to update tute packs');
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- Admin Reset Student Password ---
+  app.post('/api/admin/students/:id/reset-password', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const studentId = req.params.id;
+      const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!newPassword || newPassword.length < 6) {
+        return res.status(400).json({
+          error: 'New password must be at least 6 characters long.',
+        });
+      }
+
+      const { data: existing, error: fetchErr } = await admin
+        .schema('public')
+        .from('users')
+        .select('id, role')
+        .eq('id', studentId)
+        .eq('role', 'student')
+        .maybeSingle();
+
+      if (fetchErr) {
+        return res.status(400).json({
+          error: formatSupabaseError('Unable to verify student account', fetchErr),
+        });
+      }
+      if (!existing) {
+        return res.status(404).json({ error: 'Student account not found.' });
+      }
+
+      const { error: authErr } = await admin.auth.admin.updateUserById(studentId, {
+        password: newPassword,
+      });
+
+      if (authErr) {
+        return res.status(400).json({
+          error: authErr.message || 'Failed to reset student password.',
+        });
+      }
+
+      return res.json({ ok: true });
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Failed to reset student password');
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- Admin Delete Student ---
+  app.delete('/api/admin/students/:id', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const studentId = req.params.id;
+
+      if (req.authUser?.id === studentId) {
+        return res.status(400).json({ error: 'Cannot delete your own administrator account.' });
+      }
+
+      const { data: existing, error: fetchErr } = await admin
+        .schema('public')
+        .from('users')
+        .select('id, role')
+        .eq('id', studentId)
+        .eq('role', 'student')
+        .maybeSingle();
+
+      if (fetchErr) {
+        return res.status(400).json({
+          error: formatSupabaseError('Unable to verify student account', fetchErr),
+        });
+      }
+      if (!existing) {
+        return res.status(404).json({ error: 'Student account not found.' });
+      }
+
+      // Best-effort cleanup of R2 slips belonging to this student
+      const { data: studentPayments } = await admin
+        .schema('public')
+        .from('payments')
+        .select('*')
+        .eq('user_id', studentId);
+
+      for (const row of studentPayments || []) {
+        const norm = normalizePaymentRow(row as Record<string, unknown>);
+        if (norm.slip_key) {
+          await deleteSlipFromR2(norm.slip_key).catch(() => {});
+        }
+      }
+
+      // Remove related records (explicitly in case FK cascade is not set on older schemas)
+      await admin.schema('public').from('enrollments').delete().eq('user_id', studentId);
+      await admin.schema('public').from('payments').delete().eq('user_id', studentId);
+      await admin.schema('public').from('tute_dispatches').delete().eq('user_id', studentId);
+
+      const { error: delUserErr } = await admin
+        .schema('public')
+        .from('users')
+        .delete()
+        .eq('id', studentId)
+        .eq('role', 'student');
+
+      if (delUserErr) {
+        return res.status(400).json({
+          error: formatSupabaseError('Failed to delete student profile', delUserErr),
+        });
+      }
+
+      // Delete Supabase Auth account (ignore if already removed)
+      const { error: authDelErr } = await admin.auth.admin.deleteUser(studentId);
+      if (authDelErr && !/not found/i.test(authDelErr.message || '')) {
+        console.warn('[ADMIN_DELETE_STUDENT] Auth delete warning:', authDelErr.message);
+      }
+
+      return res.json({ ok: true });
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Failed to delete student');
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  // --- Manual / WhatsApp Payment Entry (Marks Paid Immediately) ---
+  app.post('/api/admin/payments/manual', requireAdmin, async (req, res) => {
+    try {
+      const admin = requireSupabaseAdmin();
+      const userId = typeof req.body?.user_id === 'string' ? req.body.user_id.trim() : '';
+      const batchId = typeof req.body?.batch_id === 'string' ? req.body.batch_id.trim() : '';
+      const month = typeof req.body?.month === 'string' ? req.body.month.trim() : '';
+      const referenceNo =
+        typeof req.body?.reference_no === 'string' ? req.body.reference_no.trim() : '';
+      const rawAmount = req.body?.amount;
+
+      if (!userId || !batchId || !month) {
+        return res.status(400).json({
+          error: 'Student, batch, and class month are required.',
+        });
+      }
+
+      const [studentRes, batchRes] = await Promise.all([
+        admin
+          .schema('public')
+          .from('users')
+          .select('id, full_name, student_code, phone, role')
+          .eq('id', userId)
+          .eq('role', 'student')
+          .maybeSingle(),
+        admin
+          .schema('public')
+          .from('batches')
+          .select('id, name, monthly_fee')
+          .eq('id', batchId)
+          .maybeSingle(),
+      ]);
+
+      if (studentRes.error || !studentRes.data) {
+        return res.status(404).json({ error: 'Selected student not found.' });
+      }
+      if (batchRes.error || !batchRes.data) {
+        return res.status(404).json({ error: 'Selected batch not found.' });
+      }
+
+      const parsedAmount =
+        rawAmount !== undefined && rawAmount !== '' && Number.isFinite(Number(rawAmount))
+          ? Math.max(0, Number(rawAmount))
+          : Math.max(0, Number(batchRes.data.monthly_fee) || 0);
+
+      const nowIso = new Date().toISOString();
+
+      const { data: paymentRow, error: insertErr } = await insertSchemaAdaptive(
+        admin,
+        'payments',
+        {
+          user_id: userId,
+          batch_id: batchId,
+          month,
+          amount: parsedAmount,
+          reference_no: referenceNo || 'WHATSAPP-MANUAL',
+          slip_key: '',
+          slip_file_name: 'Manual / WhatsApp Payment',
+          status: 'approved',
+          rejection_reason: null,
+          reviewed_at: nowIso,
+        },
+        {
+          requiredKeys: ['user_id', 'batch_id', 'month'],
+          aliases: {
+            month: ['month_year', 'month_label'],
+            slip_key: ['slip_url', 'receipt_url'],
+          },
+        }
+      );
+
+      if (insertErr || !paymentRow) {
+        throw insertErr || new Error('Unable to record manual payment.');
+      }
+
+      return res.status(201).json({
+        payment: normalizePaymentRow(paymentRow, {
+          batch_name: batchRes.data.name,
+          student_name: studentRes.data.full_name,
+          student_code: studentRes.data.student_code || userId.slice(0, 8),
+          student_phone: studentRes.data.phone || '',
+        }),
+      });
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Failed to record manual payment');
       return res.status(400).json({ error: msg });
     }
   });

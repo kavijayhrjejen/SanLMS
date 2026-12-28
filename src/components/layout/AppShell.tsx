@@ -14,6 +14,7 @@ import {
   PlaySquare,
   Settings,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -48,15 +49,16 @@ const ADMIN_NAV: NavItem[] = [
   { to: '/admin/notices', label: 'Notice Board', shortLabel: 'Notices', icon: Bell },
   { to: '/admin/students', label: 'Students', shortLabel: 'Students', icon: Users },
   { to: '/admin/payments', label: 'Slip Verification', shortLabel: 'Payments', icon: FileCheck2 },
+  { to: '/admin/income', label: 'Income & Reports', shortLabel: 'Income', icon: Wallet },
   { to: '/admin/settings', label: 'Site Settings', shortLabel: 'Settings', icon: Settings },
 ];
 
 const MOBILE_ADMIN_NAV: NavItem[] = [
   ADMIN_NAV[0], // Overview
   ADMIN_NAV[1], // Batches & Live
-  ADMIN_NAV[2], // Lessons
   ADMIN_NAV[4], // Students
   ADMIN_NAV[5], // Payments
+  ADMIN_NAV[6], // Income
 ];
 
 function getPageTitle(pathname: string, role: 'student' | 'admin'): string {
@@ -73,6 +75,7 @@ function getPageTitle(pathname: string, role: 'student' | 'admin'): string {
   if (pathname.startsWith('/admin/notices')) return 'Batch Notice Board';
   if (pathname.startsWith('/admin/students')) return 'Student Directory & Access';
   if (pathname.startsWith('/admin/payments')) return 'Payment Slip Verification';
+  if (pathname.startsWith('/admin/income')) return 'Income & Payment Reports';
   if (pathname.startsWith('/admin/settings')) return 'Site Settings';
   return 'Academy Operations';
 }
@@ -258,6 +261,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             {isAdmin && (
               <>
+                <Link
+                  to="/admin/lessons"
+                  className={`md:hidden p-2 rounded-sm border transition-colors ${
+                    location.pathname.startsWith('/admin/lessons')
+                      ? 'bg-[#0A0A0A] text-[#F4C400] border-[#0A0A0A]'
+                      : 'bg-white text-[#0A0A0A] border-[#E4E4E7]'
+                  }`}
+                  aria-label="Lessons and Tutes"
+                >
+                  <BookOpen className="w-4 h-4" />
+                </Link>
                 <Link
                   to="/admin/notices"
                   className={`md:hidden p-2 rounded-sm border transition-colors ${

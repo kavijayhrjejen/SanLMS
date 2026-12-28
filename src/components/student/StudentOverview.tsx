@@ -5,7 +5,6 @@ import {
   Bell,
   Calendar,
   Clock,
-  ExternalLink,
   FileText,
   Play,
   RefreshCw,
@@ -24,7 +23,6 @@ import {
   LiveIndicator,
   LiveStatusTag,
   SessionTypeTag,
-  TuteDispatchTag,
 } from '../shared/StatusBadge';
 import { LiveJoinModal } from '../shared/LiveJoinModal';
 
@@ -93,7 +91,8 @@ export function StudentOverview() {
     (b) => getCardStatus(b.id) === 'paid'
   ).length;
 
-  const safeTrackingUrl = sanitizeExternalUrl(profile?.tute_tracking_url);
+  const tutePacks = profile?.tute_packs || [];
+  const dispatchedTutesCount = tutePacks.filter((p) => p.status === 'dispatched').length;
 
   return (
     <div className="space-y-6">
@@ -303,27 +302,21 @@ export function StudentOverview() {
         </div>
 
         <div className="p-4 sm:p-5">
-          <p className="text-xs font-medium text-neutral-500">Tute Dispatch</p>
-          <div className="mt-2">
-            <TuteDispatchTag
-              status={profile?.tute_dispatch_status || 'not_dispatched'}
-            />
-          </div>
-          {safeTrackingUrl ? (
-            <a
-              href={safeTrackingUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-xs font-medium text-[#D81B60] hover:underline mt-2"
-            >
-              <span>Open Tracking Link</span>
-              <ExternalLink className="w-3 h-3" />
-            </a>
-          ) : (
-            <p className="text-xs text-neutral-500 mt-1.5">
-              {siteSettings.current_month} printed pack
-            </p>
-          )}
+          <p className="text-xs font-medium text-neutral-500">Printed Tute Packs</p>
+          <p className="text-2xl font-bold text-[#0A0A0A] mt-1.5 tabular-nums">
+            {tutePacks.length > 0 ? `${dispatchedTutesCount}/${tutePacks.length}` : '0'}
+          </p>
+          <Link
+            to="/tutes"
+            className="inline-flex items-center gap-1 text-xs font-medium text-[#D81B60] hover:underline mt-1"
+          >
+            <span>
+              {tutePacks.length > 0
+                ? `${dispatchedTutesCount} dispatched · View all`
+                : 'View tutes & schedule'}
+            </span>
+            <ArrowRight className="w-3 h-3" />
+          </Link>
         </div>
       </section>
 
