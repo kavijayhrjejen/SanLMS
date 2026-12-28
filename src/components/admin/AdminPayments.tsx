@@ -223,7 +223,7 @@ export function AdminPayments() {
             Payment Slip Verification
           </h2>
           <p className="text-xs text-neutral-500 mt-0.5">
-            Inspect uploaded bank transfer slips, record manual WhatsApp payments, and notify students in one click.
+            Inspect uploaded bank transfer slips, update payments manually, and notify students in one click.
           </p>
         </div>
         <button
@@ -232,7 +232,7 @@ export function AdminPayments() {
           className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold uppercase tracking-wide bg-[#0A0A0A] text-[#F4C400] hover:bg-neutral-800 rounded-sm transition-colors cursor-pointer whitespace-nowrap self-start sm:self-auto"
         >
           <Plus className="w-3.5 h-3.5" />
-          <span>Manual / WhatsApp Payment</span>
+          <span>Manual Update</span>
         </button>
       </div>
 
@@ -418,8 +418,9 @@ export function AdminPayments() {
                     <p className="text-xs text-neutral-600">
                       {inspectingSlip.slip_key
                         ? 'Unable to preview receipt image.'
-                        : inspectingSlip.slip_file_name === 'Manual / WhatsApp Payment'
-                          ? 'Recorded manually by administrator (WhatsApp / Cash payment — no slip uploaded in portal).'
+                        : inspectingSlip.slip_file_name === 'Manual Update' ||
+                            inspectingSlip.slip_file_name === 'Manual / WhatsApp Payment'
+                          ? 'Recorded via manual update (no slip uploaded).'
                           : 'Slip image has been deleted.'}
                     </p>
                   </div>
@@ -577,20 +578,20 @@ export function AdminPayments() {
           </div>
         </div>
       )}
-      {/* Manual / WhatsApp Payment Entry Modal */}
+      {/* Manual Update Modal */}
       {manualModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Record Manual or WhatsApp Payment"
+          aria-label="Manual Update"
         >
           <div className="w-full max-w-md bg-white border border-[#0A0A0A] rounded-md overflow-hidden">
             <div className="px-5 py-3.5 bg-[#0A0A0A] text-white border-l-4 border-[#F4C400] flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-semibold">Record Manual / WhatsApp Payment</h3>
+                <h3 className="text-sm font-semibold">Manual Update</h3>
                 <p className="text-[11px] text-neutral-400">
-                  Mark a student paid when they send their receipt via WhatsApp or cash
+                  Mark a student&apos;s monthly class fee as paid manually
                 </p>
               </div>
               <button

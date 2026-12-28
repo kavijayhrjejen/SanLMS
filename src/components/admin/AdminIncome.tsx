@@ -526,7 +526,7 @@ export function AdminIncome() {
               Paid & Unpaid Student Roster — {effectiveRosterMonth}
             </h3>
             <p className="text-xs text-neutral-500 mt-0.5">
-              See who has paid and who has not paid yet, mark WhatsApp payments as paid, or send a reminder.
+              See who has paid and who has not paid yet, update payments manually, or send a reminder.
             </p>
           </div>
 

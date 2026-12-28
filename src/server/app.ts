@@ -232,10 +232,100 @@ function extractMissingColumnName(err: { message?: string } | null | undefined):
 
 type AdminClient = ReturnType<typeof requireSupabaseAdmin>;
 
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+function formatMonthToYearMonth(raw: string): string {
+  const s = raw.trim();
+  if (!s) return '';
+  const ymd = s.match(/^(\d{4})[-/](\d{1,2})$/);
+  if (ymd) {
+    const mm = String(Math.min(12, Math.max(1, Number(ymd[2])))).padStart(2, '0');
+    return `${ymd[1]}-${mm}`;
+  }
+  const mdy = s.match(/^(\d{1,2})[-/](\d{4})$/);
+  if (mdy) {
+    const mm = String(Math.min(12, Math.max(1, Number(mdy[1])))).padStart(2, '0');
+    return `${mdy[2]}-${mm}`;
+  }
+  const yearMatch = s.match(/\b(20\d{2})\b/);
+  const lower = s.toLowerCase();
+  const monthIdx = MONTH_NAMES.findIndex(
+    (name) => lower.includes(name.toLowerCase()) || lower.includes(name.slice(0, 3).toLowerCase())
+  );
+  if (yearMatch && monthIdx >= 0) {
+    return `${yearMatch[1]}-${String(monthIdx + 1).padStart(2, '0')}`;
+  }
+  return s.slice(0, 7);
+}
+
+function formatYearMonthToDisplay(raw: string): string {
+  const s = raw.trim();
+  const match = s.match(/^(\d{4})-(\d{2})$/);
+  if (match) {
+    const idx = Number(match[2]) - 1;
+    if (idx >= 0 && idx < 12) {
+      return `${MONTH_NAMES[idx]} ${match[1]}`;
+    }
+  }
+  return s;
+}
+
+function monthsMatch(a: string, b: string): boolean {
+  const left = a.trim().toLowerCase();
+  const right = b.trim().toLowerCase();
+  if (!left || !right) return false;
+  if (left === right) return true;
+  return formatMonthToYearMonth(a) === formatMonthToYearMonth(b);
+}
+
 function extractNotNullColumnName(err: { code?: string; message?: string } | null | undefined): string | null {
   if (!err || err.code !== '23502') return null;
   const match = err.message?.match(/null value in column "([a-zA-Z0-9_]+)"/i);
   return match?.[1] || null;
+}
+
+function extractVarcharLimit(err: { code?: string; message?: string } | null | undefined): number | null {
+  if (!err || err.code !== '22001') return null;
+  const match = err.message?.match(/character varying\((\d+)\)/i);
+  return match ? Number(match[1]) : null;
+}
+
+function adaptPayloadForVarcharLimit(payload: Record<string, unknown>, maxLen: number): boolean {
+  let changed = false;
+  // First, check month-related columns (commonly VARCHAR(7) for YYYY-MM)
+  for (const key of ['month_year', 'month', 'month_label']) {
+    if (typeof payload[key] === 'string' && (payload[key] as string).length > maxLen) {
+      const converted = formatMonthToYearMonth(payload[key] as string).slice(0, maxLen);
+      if (converted !== payload[key]) {
+        payload[key] = converted;
+        changed = true;
+      }
+    }
+  }
+  if (changed) return true;
+
+  // Otherwise shorten any non-UUID string field exceeding maxLen
+  for (const [key, val] of Object.entries(payload)) {
+    if (key === 'id' || key.endsWith('_id')) continue;
+    if (typeof val === 'string' && val.length > maxLen) {
+      payload[key] = val.slice(0, maxLen);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 async function insertSchemaAdaptive(
@@ -278,6 +368,12 @@ async function insertSchemaAdaptive(
     }
 
     lastError = error;
+
+    // Handle VARCHAR(N) length limit (e.g. month_year VARCHAR(7) -> YYYY-MM)
+    const varcharLimit = extractVarcharLimit(error);
+    if (varcharLimit && adaptPayloadForVarcharLimit(payload, varcharLimit)) {
+      continue;
+    }
 
     // Handle NOT NULL violation on an aliased column (e.g., month_year)
     const notNullCol = extractNotNullColumnName(error);
@@ -358,6 +454,10 @@ async function updateSchemaAdaptive(
     }
 
     lastError = error;
+    const varcharLimit = extractVarcharLimit(error);
+    if (varcharLimit && adaptPayloadForVarcharLimit(updates, varcharLimit)) {
+      continue;
+    }
     const missingCol = extractMissingColumnName(error);
     if (!error || !isMissingColumnError(error) || !missingCol || !(missingCol in updates)) {
       break;
@@ -416,7 +516,7 @@ function normalizeLessonRow(row: Record<string, unknown>, batchName?: string) {
     id: String(row.id || ''),
     batch_id: String(row.batch_id || ''),
     batch_name: batchName || (typeof row.batch_name === 'string' ? row.batch_name : 'Batch'),
-    month: String(row.month || row.month_year || row.month_label || ''),
+    month: formatYearMonthToDisplay(String(row.month || row.month_year || row.month_label || '')),
     lesson_number: String(row.lesson_number || 'L-01'),
     title: String(row.title || ''),
     description: String(row.description || ''),
@@ -440,7 +540,7 @@ function normalizePaymentRow(
     id: String(row.id || ''),
     user_id: String(row.user_id || ''),
     batch_id: String(row.batch_id || ''),
-    month: String(row.month || row.month_year || row.month_label || ''),
+    month: formatYearMonthToDisplay(String(row.month || row.month_year || row.month_label || '')),
     amount: Number(row.amount) || 0,
     reference_no: String(row.reference_no || 'BANK-TRANSFER'),
     slip_key: slipKey,
@@ -1537,7 +1637,7 @@ export function createApiApp(): express.Express {
 
       (paymentsRes.data || []).forEach((p) => {
         const pMonth = String(p.month || p.month_year || p.month_label || '');
-        if (pMonth !== currentMonth) return;
+        if (!monthsMatch(pMonth, currentMonth)) return;
         const map = cardStatusByUser.get(p.user_id) || {};
         if (p.status === 'approved') {
           map[p.batch_id] = 'paid';
@@ -2699,9 +2799,9 @@ export function createApiApp(): express.Express {
           batch_id: batchId,
           month,
           amount: parsedAmount,
-          reference_no: referenceNo || 'WHATSAPP-MANUAL',
+          reference_no: referenceNo || 'MANUAL-UPDATE',
           slip_key: '',
-          slip_file_name: 'Manual / WhatsApp Payment',
+          slip_file_name: 'Manual Update',
           status: 'approved',
           rejection_reason: null,
           reviewed_at: nowIso,

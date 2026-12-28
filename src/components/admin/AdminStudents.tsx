@@ -797,7 +797,7 @@ export function AdminStudents() {
                             type="button"
                             onClick={() => openManualPayModal(student)}
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-[#F4C400] text-[#0A0A0A] hover:bg-[#e5b800] rounded-sm transition-colors cursor-pointer"
-                            title="Record manual or WhatsApp payment"
+                            title="Manual payment update"
                           >
                             <Banknote className="w-3.5 h-3.5" />
                             <span>Mark Paid</span>
@@ -1669,7 +1669,7 @@ export function AdminStudents() {
         </div>
       )}
 
-      {/* Manual / WhatsApp Payment Modal */}
+      {/* Manual Update Modal */}
       {manualPayStudent && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
@@ -1679,7 +1679,7 @@ export function AdminStudents() {
           <div className="w-full max-w-md bg-white border border-[#0A0A0A] rounded-md overflow-hidden">
             <div className="px-5 py-3.5 bg-[#0A0A0A] text-white border-l-4 border-[#F4C400] flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-semibold">Record Manual / WhatsApp Payment</h3>
+                <h3 className="text-sm font-semibold">Manual Update</h3>
                 <p className="text-[11px] text-neutral-400 font-mono">
                   {manualPayStudent.full_name} · {manualPayStudent.student_code}
                 </p>
