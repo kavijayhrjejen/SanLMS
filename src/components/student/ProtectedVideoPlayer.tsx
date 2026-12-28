@@ -10,6 +10,7 @@ import {
   Minimize,
   Pause,
   Play,
+  RotateCcw,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -22,6 +23,8 @@ interface ProtectedVideoPlayerProps {
   batchName: string;
   onBack: () => void;
 }
+
+type PlaybackState = 'unstarted' | 'buffering' | 'playing' | 'paused' | 'ended';
 
 interface YTPlayerInstance {
   playVideo: () => void;
@@ -45,9 +48,12 @@ declare global {
         options: Record<string, unknown>
       ) => YTPlayerInstance;
       PlayerState?: {
+        UNSTARTED: number;
+        ENDED: number;
         PLAYING: number;
         PAUSED: number;
-        ENDED: number;
+        BUFFERING: number;
+        CUED: number;
       };
     };
     onYouTubeIframeAPIReady?: () => void;
@@ -74,6 +80,15 @@ function formatTime(totalSeconds: number): string {
     return `${hrs}:${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
   }
   return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function buildNoCookieEmbedUrl(videoId: string): string {
+  const safeId = encodeURIComponent(videoId.trim());
+  const base = `https://www.youtube-nocookie.com/embed/${safeId}?controls=0&rel=0&modestbranding=1&iv_load_policy=3&disablekb=1&playsinline=1&enablejsapi=1&fs=0`;
+  if (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)) {
+    return `${base}&origin=${encodeURIComponent(window.location.origin)}`;
+  }
+  return base;
 }
 
 function loadYouTubeApi(): Promise<void> {
@@ -105,11 +120,12 @@ export function ProtectedVideoPlayer({
 }: ProtectedVideoPlayerProps) {
   const { user, pushToast } = useAuth();
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const mountRef = useRef<HTMLDivElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
+  const pendingPlayRef = useRef(false);
 
   const [playerReady, setPlayerReady] = useState(false);
-  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackState, setPlaybackState] = useState<PlaybackState>('unstarted');
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(Math.max(60, lesson.duration_minutes * 60));
   const [volume, setVolume] = useState(85);
@@ -119,48 +135,57 @@ export function ProtectedVideoPlayer({
   const [watermarkIdx, setWatermarkIdx] = useState(0);
   const [copiedDrive, setCopiedDrive] = useState(false);
 
+  const isPlaying = playbackState === 'playing' || playbackState === 'buffering';
   const playbackSpeed = SPEEDS[speedIndex];
   const safeDriveUrl = sanitizeExternalUrl(lesson.drive_tute_url);
+  const embedUrl = buildNoCookieEmbedUrl(lesson.youtube_video_id);
 
-  // Initialize YouTube Unlisted IFrame Player (clean: no DevTools blocking hacks)
+  // Attach YouTube IFrame API controller to the youtube-nocookie iframe
   useEffect(() => {
     let active = true;
+    pendingPlayRef.current = false;
     setPlayerReady(false);
-    setIsPlaying(false);
+    setPlaybackState('unstarted');
     setCurrentTime(0);
 
     loadYouTubeApi().then(() => {
-      if (!active || !mountRef.current || !window.YT?.Player) return;
-      mountRef.current.replaceChildren();
-      const target = document.createElement('div');
-      mountRef.current.appendChild(target);
+      if (!active || !iframeRef.current || !window.YT?.Player) return;
 
-      const player = new window.YT.Player(target, {
-        host: 'https://www.youtube-nocookie.com',
-        videoId: lesson.youtube_video_id,
-        width: '100%',
-        height: '100%',
-        playerVars: {
-          modestbranding: 1,
-          rel: 0,
-          controls: 0,
-          disablekb: 1,
-          fs: 0,
-          iv_load_policy: 3,
-          playsinline: 1,
-        },
+      const player = new window.YT.Player(iframeRef.current, {
         events: {
           onReady: () => {
             if (!active) return;
             setPlayerReady(true);
-            const dur = player.getDuration();
-            if (dur > 0) setDuration(dur);
-            player.setVolume(volume);
+            try {
+              const dur = player.getDuration();
+              if (dur > 0) setDuration(dur);
+              player.setVolume(volume);
+              if (pendingPlayRef.current) {
+                pendingPlayRef.current = false;
+                setPlaybackState('buffering');
+                player.playVideo();
+              }
+            } catch {
+              // ignore init timing error
+            }
           },
           onStateChange: (ev: { data: number }) => {
             if (!active) return;
-            const playingState = window.YT?.PlayerState?.PLAYING ?? 1;
-            setIsPlaying(ev.data === playingState);
+            const states = window.YT?.PlayerState;
+            const PLAYING = states?.PLAYING ?? 1;
+            const PAUSED = states?.PAUSED ?? 2;
+            const ENDED = states?.ENDED ?? 0;
+            const BUFFERING = states?.BUFFERING ?? 3;
+
+            if (ev.data === PLAYING) {
+              setPlaybackState('playing');
+            } else if (ev.data === PAUSED) {
+              setPlaybackState('paused');
+            } else if (ev.data === ENDED) {
+              setPlaybackState('ended');
+            } else if (ev.data === BUFFERING) {
+              setPlaybackState('buffering');
+            }
           },
         },
       });
@@ -181,7 +206,7 @@ export function ProtectedVideoPlayer({
 
   // Poll current playback time cleanly while playing
   useEffect(() => {
-    if (!playerReady || !isPlaying) return;
+    if (!playerReady || playbackState !== 'playing') return;
     const id = window.setInterval(() => {
       try {
         const t = playerRef.current?.getCurrentTime();
@@ -193,7 +218,7 @@ export function ProtectedVideoPlayer({
       }
     }, 500);
     return () => window.clearInterval(id);
-  }, [playerReady, isPlaying]);
+  }, [playerReady, playbackState]);
 
   // Dynamic moving watermark reposition every 4.5 seconds
   useEffect(() => {
@@ -214,13 +239,21 @@ export function ProtectedVideoPlayer({
   }, []);
 
   const togglePlay = () => {
-    if (!playerRef.current || !playerReady) return;
+    if (!playerRef.current || !playerReady) {
+      pendingPlayRef.current = true;
+      return;
+    }
     if (isPlaying) {
+      // Optimistically show pause overlay immediately so YouTube's "More videos" drawer never flashes
+      setPlaybackState('paused');
       playerRef.current.pauseVideo();
-      setIsPlaying(false);
     } else {
+      if (playbackState === 'ended') {
+        playerRef.current.seekTo(0, true);
+        setCurrentTime(0);
+      }
+      setPlaybackState('playing');
       playerRef.current.playVideo();
-      setIsPlaying(true);
     }
   };
 
@@ -278,6 +311,8 @@ export function ProtectedVideoPlayer({
   const progressPercent = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const zone = WATERMARK_ZONES[watermarkIdx];
   const watermarkLabel = `${user?.full_name || 'Student'} • ${user?.phone || user?.student_code || user?.email || ''}`;
+  const showCoverOverlay =
+    playbackState === 'unstarted' || playbackState === 'paused' || playbackState === 'ended';
 
   return (
     <div className="space-y-5">
@@ -294,7 +329,7 @@ export function ProtectedVideoPlayer({
 
         <span className="inline-flex items-center gap-1.5 text-xs text-neutral-600">
           <Lock className="w-3.5 h-3.5 text-[#D81B60]" />
-          <span>Protected Unlisted Playback · Watermarked Session</span>
+          <span>Protected Lesson Playback · Watermarked Session</span>
         </span>
       </div>
 
@@ -308,9 +343,15 @@ export function ProtectedVideoPlayer({
           >
             {/* 16:9 Frame */}
             <div className="relative aspect-video w-full bg-[#0A0A0A] overflow-hidden">
-              <div
-                ref={mountRef}
-                className="w-full h-full pointer-events-none"
+              <iframe
+                key={lesson.youtube_video_id}
+                ref={iframeRef}
+                src={embedUrl}
+                title={lesson.title}
+                tabIndex={-1}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                referrerPolicy="strict-origin-when-cross-origin"
+                className="w-full h-full border-0 pointer-events-none"
               />
 
               {/* Dynamic Moving Semi-Transparent Watermark */}
@@ -326,16 +367,56 @@ export function ProtectedVideoPlayer({
                 </div>
               </div>
 
-              {/* Transparent Protective Overlay (blocks right-click & direct YouTube frame clicks) */}
+              {/* Transparent Click-Shield & Dark/Blurred Paused/Ended Cover Overlay */}
               <div
-                className="absolute inset-0 z-30 cursor-pointer flex items-center justify-center"
+                role="button"
+                tabIndex={0}
                 onClick={togglePlay}
+                onKeyDown={(e) => {
+                  if (e.key === ' ' || e.key === 'Enter') {
+                    e.preventDefault();
+                    togglePlay();
+                  }
+                }}
                 onContextMenu={(e) => e.preventDefault()}
-                aria-label={isPlaying ? 'Pause lesson' : 'Play lesson'}
+                aria-label={
+                  isPlaying
+                    ? 'Pause lesson'
+                    : playbackState === 'paused'
+                      ? 'Paused — Click to Resume'
+                      : playbackState === 'ended'
+                        ? 'Lesson ended — Click to Replay'
+                        : 'Play lesson'
+                }
+                className={`absolute inset-0 z-30 pointer-events-auto cursor-pointer flex items-center justify-center transition-all duration-200 ${
+                  showCoverOverlay
+                    ? 'bg-[#0A0A0A]/85 backdrop-blur-md'
+                    : 'bg-transparent'
+                }`}
               >
-                {!isPlaying && (
-                  <div className="w-14 h-14 bg-[#0A0A0A]/90 border border-[#F4C400] rounded-sm flex items-center justify-center text-[#F4C400]">
-                    <Play className="w-6 h-6 fill-current ml-0.5" />
+                {showCoverOverlay && (
+                  <div className="flex flex-col items-center gap-3 px-6 py-5 text-center">
+                    <div className="w-14 h-14 bg-[#0A0A0A] border-2 border-[#F4C400] rounded-sm flex items-center justify-center text-[#F4C400] shadow-lg">
+                      {playbackState === 'ended' ? (
+                        <RotateCcw className="w-6 h-6" />
+                      ) : (
+                        <Play className="w-6 h-6 fill-current ml-0.5" />
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold tracking-tight text-white">
+                        {playbackState === 'paused'
+                          ? 'Paused — Click to Resume'
+                          : playbackState === 'ended'
+                            ? 'Lesson Ended — Click to Replay'
+                            : playerReady
+                              ? 'Click to Start Lesson'
+                              : 'Loading Lesson...'}
+                      </p>
+                      <p className="text-[11px] font-mono text-neutral-400 max-w-xs truncate">
+                        {lesson.lesson_number} · {lesson.title}
+                      </p>
+                    </div>
                   </div>
                 )}
               </div>
